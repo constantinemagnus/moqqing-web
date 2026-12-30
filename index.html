@@ -153,39 +153,6 @@
         border-color: var(--accent);
       }
 
-      .viewer-pill {
-        position: absolute;
-        inset-block-start: 1rem;
-        inset-inline-start: 1rem;
-        z-index: 11;
-        display: inline-flex;
-        align-items: center;
-        gap: 0.45rem;
-        padding: 0.35rem 0.7rem;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        background: rgba(15, 23, 42, 0.78);
-        color: var(--text);
-        font-size: 0.8rem;
-        font-weight: 500;
-        font-variant-numeric: tabular-nums;
-        letter-spacing: -0.01em;
-        pointer-events: none;
-        user-select: none;
-      }
-
-      .viewer-pill[hidden] {
-        display: none;
-      }
-
-      .viewer-dot {
-        width: 0.45rem;
-        height: 0.45rem;
-        border-radius: 50%;
-        background: #22c55e;
-        flex: none;
-      }
-
       :where(a, button):focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: 2px;
@@ -205,11 +172,6 @@
       <button id="unmute-btn" class="unmute-btn" type="button" hidden>
         Click anywhere to unmute
       </button>
-
-      <div id="viewer-pill" class="viewer-pill" role="status" aria-live="polite" hidden>
-        <span class="viewer-dot" aria-hidden="true"></span>
-        <span id="viewer-count"></span>
-      </div>
 
       <div id="status-overlay" class="status-overlay" role="status" aria-live="polite" hidden>
         <div class="status-card">
@@ -231,8 +193,6 @@
       const playerUi = document.getElementById("player-ui");
       const player = document.getElementById("player");
       const unmuteBtn = document.getElementById("unmute-btn");
-      const viewerPill = document.getElementById("viewer-pill");
-      const viewerCount = document.getElementById("viewer-count");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
       const detail = document.getElementById("status-detail");
@@ -538,12 +498,94 @@
         }
       }
 
+      let currentViewerCount = 0;
+
+      function ensureViewerCounter() {
+        const root = playerUi.shadowRoot;
+        if (!root) return null;
+        let el = root.getElementById("moqqing-viewers");
+        if (!el) {
+          const leftGroup = root.querySelector(".controls > .controls-group");
+          if (!leftGroup) return null;
+          el = document.createElement("span");
+          el.id = "moqqing-viewers";
+          el.className = "moqqing-viewers";
+          el.setAttribute("role", "status");
+          el.setAttribute("aria-live", "polite");
+          el.hidden = true;
+
+          const svgNS = "http://www.w3.org/2000/svg";
+          const svg = document.createElementNS(svgNS, "svg");
+          svg.setAttribute("viewBox", "0 0 20 20");
+          svg.setAttribute("width", "16");
+          svg.setAttribute("height", "16");
+          svg.setAttribute("aria-hidden", "true");
+          svg.classList.add("moqqing-viewers-icon");
+          const path = document.createElementNS(svgNS, "path");
+          path.setAttribute("fill", "currentColor");
+          path.setAttribute("fill-rule", "evenodd");
+          path.setAttribute("clip-rule", "evenodd");
+          path.setAttribute(
+            "d",
+            "M10 9a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 8a6 6 0 1 1 12 0v.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V17Z"
+          );
+          svg.appendChild(path);
+
+          const num = document.createElement("span");
+          num.className = "moqqing-viewers-num";
+          el.append(svg, num);
+
+          qualityObserver?.disconnect();
+          try {
+            const liveBadge = leftGroup.querySelector(".badge");
+            if (liveBadge && liveBadge.nextSibling) {
+              leftGroup.insertBefore(el, liveBadge.nextSibling);
+            } else {
+              leftGroup.appendChild(el);
+            }
+          } finally {
+            observeQualityRoot();
+          }
+        }
+        return el;
+      }
+
+      function renderViewerCount(count = currentViewerCount) {
+        currentViewerCount = typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+        const el = ensureViewerCounter();
+        if (!el) return;
+        qualityObserver?.disconnect();
+        try {
+          if (currentViewerCount > 0) {
+            const num = el.querySelector(".moqqing-viewers-num");
+            const text = String(currentViewerCount);
+            const label = `${currentViewerCount} ${currentViewerCount === 1 ? "viewer" : "viewers"}`;
+            if (num && num.textContent !== text) {
+              num.textContent = text;
+            }
+            if (el.title !== label) {
+              el.title = label;
+              el.setAttribute("aria-label", label);
+            }
+            if (el.hidden) el.hidden = false;
+          } else if (!el.hidden) {
+            el.hidden = true;
+          }
+        } finally {
+          observeQualityRoot();
+        }
+      }
+
       function attachQualityObserver() {
         const root = playerUi.shadowRoot;
         if (!root || qualityObserver) return;
-        qualityObserver = new MutationObserver(() => enhanceQualityMenu());
+        qualityObserver = new MutationObserver(() => {
+          enhanceQualityMenu();
+          renderViewerCount();
+        });
         observeQualityRoot();
         enhanceQualityMenu();
+        renderViewerCount();
       }
 
       function stripPlayerBlur() {
@@ -556,6 +598,25 @@
             backdrop-filter: none !important;
             -webkit-backdrop-filter: none !important;
             background-color: transparent !important;
+          }
+          .moqqing-viewers {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            height: 2.25rem;
+            padding: 0 0.4rem;
+            font-size: 0.8125rem;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            color: rgba(255, 255, 255, 0.9);
+            user-select: none;
+          }
+          .moqqing-viewers[hidden] {
+            display: none;
+          }
+          .moqqing-viewers-icon {
+            color: #f87171;
+            flex-shrink: 0;
           }
         `;
         root.appendChild(style);
@@ -701,12 +762,7 @@
         let closing = false;
 
         function setCount(n) {
-          if (typeof n === "number" && Number.isFinite(n) && n > 0) {
-            viewerCount.textContent = `${n} watching`;
-            viewerPill.hidden = false;
-          } else {
-            viewerPill.hidden = true;
-          }
+          renderViewerCount(n);
         }
 
         function clearTimers() {
