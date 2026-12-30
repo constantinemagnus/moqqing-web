@@ -183,31 +183,14 @@
     </main>
 
     <script type="module">
-      import { assets, DiscordSDK } from "./vendor/moqqing-deps.js";
+      import { assets } from "./vendor/moqqing-deps.js";
 
-      // Load AudioWorklet & WASM from same-origin static files (CSP-safe inside Discord Activities).
+      // Load AudioWorklet & WASM from same-origin static files.
       assets(new URL("./vendor/watch-assets/", window.location.href));
 
-      const isDiscord = window.location.hostname.endsWith(".discordsays.com");
-      if (isDiscord) {
-        try {
-          const clientId = window.location.hostname.split(".")[0];
-          const discordSdk = new DiscordSDK(clientId);
-          discordSdk.ready().catch(() => {});
-        } catch {
-          // Ignore SDK init errors outside Discord client
-        }
-      }
-
-      const RELAY_URL = isDiscord
-        ? `wss://${window.location.host}/.proxy/relay/movie`
-        : "https://relay.moqqing.com/movie";
-      const PRESENCE_URL = isDiscord
-        ? `wss://${window.location.host}/.proxy/presence/ws`
-        : "wss://presence.moqqing.com/ws";
-      const ANNOUNCED_URL = isDiscord
-        ? `${window.location.origin}/.proxy/relay/announced/movie`
-        : "https://relay.moqqing.com/announced/movie";
+      const RELAY_URL = "https://relay.moqqing.com/movie";
+      const PRESENCE_URL = "wss://presence.moqqing.com/ws";
+      const ANNOUNCED_URL = "https://relay.moqqing.com/announced/movie";
       const DEFAULT_ROOM = "night";
       const ROOM_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
@@ -1014,7 +997,7 @@
       })();
 
       // Dynamically discover all live rooms from moq-relay's /announced/movie endpoint
-      // on both web and Discord Activity (never hardcoding stream keys in public code).
+      // (never hardcoding stream keys in public code).
       (() => {
         let userPickedRoom = resolved.explicit;
 
@@ -1024,7 +1007,7 @@
           room = nextRoom;
           broadcastName = `${room}.hang`;
           document.title = room === DEFAULT_ROOM ? "moqqing" : `${room} · moqqing`;
-          if (!isDiscord && manual) {
+          if (manual) {
             const nextUrl = new URL(window.location.href);
             if (room === DEFAULT_ROOM) nextUrl.searchParams.delete("room");
             else nextUrl.searchParams.set("room", room);
