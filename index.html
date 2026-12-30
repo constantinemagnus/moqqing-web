@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>moqqing</title>
+    <style>
+      :root {
+        color-scheme: only dark;
+        --bg: #070a12;
+        --surface: rgba(15, 23, 42, 0.82);
+        --border: rgba(148, 163, 184, 0.22);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --live: #22c55e;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        overflow: hidden;
+      }
+
+      body {
+        height: 100vh;
+      }
+
+      @supports (height: 100dvh) {
+        body {
+          height: 100dvh;
+        }
+      }
+
+      .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      main {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        display: grid;
+        place-items: center;
+        background: var(--bg);
+      }
+
+      moq-watch-ui {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      moq-watch {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      moq-watch canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        background: #000;
+      }
+
+      .status-overlay {
+        position: absolute;
+        inset-block-start: 1.25rem;
+        inset-inline: 1rem;
+        display: flex;
+        justify-content: center;
+        pointer-events: none;
+        transition: opacity 180ms ease;
+      }
+
+      .status-overlay[hidden] {
+        display: none;
+      }
+
+      .status-card {
+        max-width: 28rem;
+        padding: 0.75rem 1.15rem;
+        border-radius: 0.75rem;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        backdrop-filter: blur(10px);
+        text-align: center;
+      }
+
+      .status-heading {
+        margin: 0 0 0.35rem;
+        font-size: 1rem;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: var(--text);
+      }
+
+      .status-detail {
+        margin: 0;
+        font-size: 0.875rem;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+
+      .status-detail code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: var(--text);
+        background: rgba(148, 163, 184, 0.14);
+        padding: 0.1rem 0.35rem;
+        border-radius: 0.3rem;
+      }
+
+      :where(a, button):focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 class="visually-hidden">moqqing live stream player</h1>
+
+      <moq-watch-ui id="player-ui">
+        <moq-watch id="player" url="https://relay.moqqing.com/movie" name="night.hang">
+          <canvas></canvas>
+        </moq-watch>
+      </moq-watch-ui>
+
+      <div id="status-overlay" class="status-overlay" role="status" aria-live="polite">
+        <div class="status-card">
+          <p id="status-heading" class="status-heading">Connecting to stream…</p>
+          <p id="status-detail" class="status-detail"></p>
+        </div>
+      </div>
+    </main>
+
+    <script type="module">
+      import "https://esm.sh/@moq/watch@0.22.1/element";
+      import "https://esm.sh/@moq/watch@0.22.1/ui";
+
+      const RELAY_URL = "https://relay.moqqing.com/movie";
+      const DEFAULT_ROOM = "night";
+
+      function resolveRoom() {
+        const raw = new URLSearchParams(window.location.search).get("room");
+        if (!raw) return DEFAULT_ROOM;
+        const cleaned = raw.trim().replace(/\.hang$/i, "");
+        if (!cleaned || !/^[a-zA-Z0-9._-]+$/.test(cleaned) || cleaned.startsWith(".")) {
+          return DEFAULT_ROOM;
+        }
+        return cleaned;
+      }
+
+      const room = resolveRoom();
+      const broadcastName = `${room}.hang`;
+
+      if (room !== DEFAULT_ROOM) {
+        document.title = `${room} · moqqing`;
+      }
+
+      const player = document.getElementById("player");
+      const overlay = document.getElementById("status-overlay");
+      const heading = document.getElementById("status-heading");
+      const detail = document.getElementById("status-detail");
+
+      player.setAttribute("url", RELAY_URL);
+      player.setAttribute("name", broadcastName);
+
+      function setStatus(visible, titleText, detailHtml) {
+        overlay.hidden = !visible;
+        if (visible) {
+          heading.textContent = titleText;
+          detail.replaceChildren();
+          if (typeof detailHtml === "string") {
+            detail.textContent = detailHtml;
+          } else if (detailHtml instanceof Node) {
+            detail.appendChild(detailHtml);
+          }
+        }
+      }
+
+      function offlineDetail(roomName) {
+        const frag = document.createDocumentFragment();
+        frag.append("Waiting for a host to go live in room ");
+        const code = document.createElement("code");
+        code.textContent = roomName;
+        frag.append(code, ". Playback starts automatically.");
+        return frag;
+      }
+
+      setStatus(true, "Connecting…", offlineDetail(room));
+
+      function updateFromPlayer() {
+        const broadcastStatus = player.broadcast?.out?.status?.peek?.();
+        const connErr = player.out?.connection?.peek?.()?.error?.peek?.() ?? player.connection?.error?.peek?.();
+        const broadcastErr = player.broadcast?.out?.error?.peek?.();
+
+        if (broadcastStatus === "live" || broadcastStatus === "loading") {
+          setStatus(false, "", "");
+        } else if (broadcastStatus === "offline") {
+          setStatus(true, "No host is live right now", offlineDetail(room));
+        } else if (broadcastStatus === "error" || connErr || broadcastErr) {
+          const msg = (broadcastErr || connErr)?.message || "Could not reach relay.moqqing.com.";
+          setStatus(true, "Connection error", msg);
+        } else if (broadcastStatus === "unsupported") {
+          setStatus(true, "Unsupported stream format", "Try Chrome, Edge, Brave, or Safari.");
+        } else {
+          setStatus(true, "Connecting…", offlineDetail(room));
+        }
+      }
+
+      customElements.whenDefined("moq-watch").then(() => {
+        updateFromPlayer();
+        const statusSig = player.broadcast?.out?.status;
+        if (statusSig && typeof statusSig.subscribe === "function") {
+          statusSig.subscribe(() => updateFromPlayer());
+        } else {
+          window.setInterval(updateFromPlayer, 750);
+        }
+      });
+    </script>
+  </body>
+</html>
