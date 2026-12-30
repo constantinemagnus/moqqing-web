@@ -260,6 +260,251 @@
         // Fallback: leave default unmuted behavior
       }
 
+      function hexToBytes(input) {
+        if (input instanceof Uint8Array) return input;
+        if (typeof input !== "string" || input.length < 2 || input.length % 2 !== 0) return null;
+        const out = new Uint8Array(input.length / 2);
+        for (let i = 0; i < out.length; i++) {
+          const byte = Number.parseInt(input.slice(i * 2, i * 2 + 2), 16);
+          if (Number.isNaN(byte)) return null;
+          out[i] = byte;
+        }
+        return out;
+      }
+
+      // Parse coded dimensions from an av1C record's embedded AV1 Sequence Header OBU (AV1 spec §5.5.1).
+      function parseAv1Dimensions(description) {
+        const bytes = hexToBytes(description);
+        if (!bytes || bytes.length < 6 || bytes[0] !== 0x81) return null;
+
+        let pos = 4;
+        while (pos < bytes.length) {
+          const hdr = bytes[pos++];
+          if (hdr & 0x80) return null; // forbidden bit
+          const obuType = (hdr >> 3) & 0x0f;
+          const hasExtension = (hdr >> 2) & 1;
+          const hasSize = (hdr >> 1) & 1;
+          if (hasExtension) pos++;
+
+          let obuSize = bytes.length - pos;
+          if (hasSize) {
+            obuSize = 0;
+            for (let i = 0; i < 8 && pos < bytes.length; i++) {
+              const b = bytes[pos++];
+              obuSize |= (b & 0x7f) << (i * 7);
+              if (!(b & 0x80)) break;
+            }
+          }
+
+          if (obuType === 1 && pos + obuSize <= bytes.length) {
+            const payload = bytes.subarray(pos, pos + obuSize);
+            let bitPos = 0;
+            const totalBits = payload.length * 8;
+            const readBits = (n) => {
+              if (bitPos + n > totalBits) throw new RangeError("truncated");
+              let v = 0;
+              for (let i = 0; i < n; i++) {
+                const byteIdx = bitPos >> 3;
+                const bitIdx = 7 - (bitPos & 7);
+                v = v * 2 + ((payload[byteIdx] >> bitIdx) & 1);
+                bitPos++;
+              }
+              return v;
+            };
+            const skipUvlc = () => {
+              let leadingZeros = 0;
+              while (readBits(1) === 0) {
+                leadingZeros++;
+                if (leadingZeros >= 32) return;
+              }
+              if (leadingZeros > 0) readBits(leadingZeros);
+            };
+
+            try {
+              readBits(3); // seq_profile
+              readBits(1); // still_picture
+              const reducedStillPicture = readBits(1);
+              if (reducedStillPicture) {
+                readBits(5); // seq_level_idx[0]
+              } else {
+                const timingInfoPresent = readBits(1);
+                let decoderModelInfoPresent = 0;
+                let bufferDelayLen = 0;
+                if (timingInfoPresent) {
+                  readBits(32); // num_units_in_display_tick
+                  readBits(32); // time_scale
+                  if (readBits(1)) skipUvlc(); // equal_picture_interval
+                  decoderModelInfoPresent = readBits(1);
+                  if (decoderModelInfoPresent) {
+                    bufferDelayLen = readBits(5) + 1;
+                    readBits(32); // num_units_in_decoding_tick
+                    readBits(5); // buffer_removal_time_length_minus_1
+                    readBits(5); // frame_presentation_time_length_minus_1
+                  }
+                }
+                const initialDisplayDelayPresent = readBits(1);
+                const operatingPointsCnt = readBits(5) + 1;
+                for (let i = 0; i < operatingPointsCnt; i++) {
+                  readBits(12); // operating_point_idc
+                  const seqLevelIdx = readBits(5);
+                  if (seqLevelIdx > 7) readBits(1); // seq_tier
+                  if (decoderModelInfoPresent && readBits(1)) {
+                    readBits(bufferDelayLen); // decoder_buffer_delay
+                    readBits(bufferDelayLen); // encoder_buffer_delay
+                    readBits(1); // low_delay_mode_flag
+                  }
+                  if (initialDisplayDelayPresent && readBits(1)) {
+                    readBits(4); // initial_display_delay_minus_1
+                  }
+                }
+              }
+              const widthBits = readBits(4) + 1;
+              const heightBits = readBits(4) + 1;
+              const width = readBits(widthBits) + 1;
+              const height = readBits(heightBits) + 1;
+              if (width > 0 && height > 0) return { width, height };
+            } catch {
+              return null;
+            }
+          }
+          pos += obuSize;
+        }
+        return null;
+      }
+
+      function formatBitrateLabel(bps) {
+        if (!Number.isFinite(bps) || bps <= 0) return null;
+        if (bps >= 1_000_000) {
+          const rounded = Math.round((bps / 1_000_000) * 10) / 10;
+          return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} Mbps`;
+        }
+        return `${Math.round(bps / 1000)} kbps`;
+      }
+
+      function getRenditionMeta(name, config) {
+        let width = config?.codedWidth;
+        let height = config?.codedHeight;
+        if ((!width || !height) && config?.codec?.startsWith("av01") && config?.description) {
+          const parsed = parseAv1Dimensions(config.description);
+          if (parsed) {
+            width = parsed.width;
+            height = parsed.height;
+          }
+        }
+        const bitrate = config?.bitrate;
+        const bitrateLabel = formatBitrateLabel(bitrate);
+        const shortLabel = height ? `${height}p` : name;
+        const title = height
+          ? bitrateLabel
+            ? `${height}p · ${bitrateLabel}`
+            : `${height}p`
+          : bitrateLabel
+            ? `${name} · ${bitrateLabel}`
+            : name;
+
+        const subParts = [];
+        if (width && height) subParts.push(`${width}×${height}`);
+        if (config?.framerate) subParts.push(`${Math.round(config.framerate)}fps`);
+        if (config?.codec) subParts.push(config.codec);
+        const subtitle = subParts.join(" · ");
+        const area = width && height ? width * height : 0;
+
+        return { name, width, height, area, bitrate: bitrate ?? 0, shortLabel, title, subtitle };
+      }
+
+      let qualityObserver = null;
+
+      function observeQualityRoot() {
+        const root = playerUi.shadowRoot;
+        if (!root || !qualityObserver) return;
+        qualityObserver.observe(root, { childList: true, subtree: true });
+      }
+
+      function enhanceQualityMenu() {
+        const root = playerUi.shadowRoot;
+        if (!root) return;
+        const list = root.querySelector(".q-list");
+        if (!list) return;
+
+        const catalog = player.video?.source?.out?.catalog?.peek?.();
+        const renditions = catalog?.renditions;
+        if (!renditions) return;
+
+        // Match @moq/watch/ui's exact initial render order: Auto row + catalog entries sorted by coded area.
+        const rawEntries = Object.entries(renditions);
+        rawEntries.sort((a, b) => {
+          const sa = (a[1].codedWidth ?? 0) * (a[1].codedHeight ?? 0);
+          const sb = (b[1].codedWidth ?? 0) * (b[1].codedHeight ?? 0);
+          return sb - sa;
+        });
+
+        const rows = Array.from(list.querySelectorAll(":scope > .q-row"));
+        if (rows.length !== rawEntries.length + 1) return;
+
+        const activeTrack = player.video?.source?.out?.track?.peek?.();
+        const manualTrack = player.controls?.video?.target?.peek?.()?.name;
+        const metaByName = new Map(rawEntries.map(([name, cfg]) => [name, getRenditionMeta(name, cfg)]));
+
+        // Disconnect observer across our own DOM edits so we never re-trigger ourselves.
+        qualityObserver?.disconnect();
+        try {
+          // Update "Auto" row subtitle to show friendly resolution instead of raw track ID.
+          const autoSubEl = rows[0].querySelector(".q-row-sub");
+          if (autoSubEl && activeTrack && !manualTrack) {
+            const activeMeta = metaByName.get(activeTrack);
+            const nextAutoSub = activeMeta ? `auto · currently ${activeMeta.shortLabel}` : null;
+            if (nextAutoSub && autoSubEl.textContent !== nextAutoSub) {
+              autoSubEl.textContent = nextAutoSub;
+            }
+          }
+
+          const renditionRows = [];
+          for (let i = 0; i < rawEntries.length; i++) {
+            const row = rows[i + 1];
+            const trackName = row.dataset.moqqingTrack || rawEntries[i][0];
+            if (row.dataset.moqqingTrack !== trackName) {
+              row.dataset.moqqingTrack = trackName;
+            }
+            const meta = metaByName.get(trackName);
+            if (!meta) continue;
+
+            const titleEl = row.querySelector(".q-row-title");
+            if (titleEl) {
+              const badge = titleEl.querySelector(".q-row-playing");
+              const firstText = titleEl.firstChild?.nodeType === Node.TEXT_NODE ? titleEl.firstChild.nodeValue : null;
+              if (firstText !== meta.title) {
+                titleEl.textContent = meta.title;
+                if (badge) titleEl.appendChild(badge);
+              }
+            }
+            const subEl = row.querySelector(".q-row-sub");
+            if (subEl && meta.subtitle && subEl.textContent !== meta.subtitle) {
+              subEl.textContent = meta.subtitle;
+            }
+            renditionRows.push({ row, meta });
+          }
+
+          // Re-sort highest resolution/bitrate first while preserving button click listeners.
+          renditionRows.sort((a, b) => (b.meta.area - a.meta.area) || (b.meta.bitrate - a.meta.bitrate));
+          const needsReorder = renditionRows.some((item, idx) => rows[idx + 1] !== item.row);
+          if (needsReorder) {
+            for (const { row } of renditionRows) {
+              list.appendChild(row);
+            }
+          }
+        } finally {
+          observeQualityRoot();
+        }
+      }
+
+      function attachQualityObserver() {
+        const root = playerUi.shadowRoot;
+        if (!root || qualityObserver) return;
+        qualityObserver = new MutationObserver(() => enhanceQualityMenu());
+        observeQualityRoot();
+        enhanceQualityMenu();
+      }
+
       function stripPlayerBlur() {
         const root = playerUi.shadowRoot;
         if (!root || root.getElementById("moqqing-no-blur")) return;
@@ -376,7 +621,11 @@
 
       customElements.whenDefined("moq-watch-ui").then(() => {
         stripPlayerBlur();
-        queueMicrotask(stripPlayerBlur);
+        attachQualityObserver();
+        queueMicrotask(() => {
+          stripPlayerBlur();
+          attachQualityObserver();
+        });
       });
 
       customElements.whenDefined("moq-watch").then(() => {
@@ -394,6 +643,8 @@
           watchSignal(player.out?.connection),
           watchSignal(player.connection?.error),
         ];
+        player.video?.source?.out?.catalog?.subscribe?.(() => enhanceQualityMenu());
+        player.video?.source?.out?.track?.subscribe?.(() => enhanceQualityMenu());
         if (!subscribed.every(Boolean)) {
           window.setInterval(updateFromPlayer, 750);
         }
