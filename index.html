@@ -153,41 +153,6 @@
         border-color: var(--accent);
       }
 
-      .room-switcher {
-        position: absolute;
-        inset-block-start: 1rem;
-        inset-inline-start: 1rem;
-        z-index: 11;
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.35rem;
-      }
-
-      .room-switcher[hidden] {
-        display: none;
-      }
-
-      .room-chip {
-        padding: 0.35rem 0.7rem;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        background: rgba(15, 23, 42, 0.8);
-        color: var(--muted);
-        font: 600 0.78rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        cursor: pointer;
-      }
-
-      .room-chip:hover {
-        color: var(--text);
-        border-color: var(--accent);
-      }
-
-      .room-chip[aria-pressed="true"] {
-        color: var(--text);
-        border-color: var(--accent);
-        background: rgba(56, 189, 248, 0.18);
-      }
-
       :where(a, button):focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: 2px;
@@ -203,8 +168,6 @@
           <canvas></canvas>
         </moq-watch>
       </moq-watch-ui>
-
-      <nav id="room-switcher" class="room-switcher" aria-label="Live rooms" hidden></nav>
 
       <button id="unmute-btn" class="unmute-btn" type="button" hidden>
         Click anywhere to unmute
@@ -243,13 +206,12 @@
         : "wss://presence.moqqing.com/ws";
       const ANNOUNCED_URL = isDiscord
         ? `${window.location.origin}/.proxy/relay/announced/movie`
-        : null;
+        : "https://relay.moqqing.com/announced/movie";
       const DEFAULT_ROOM = "night";
       const ROOM_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
       const playerUi = document.getElementById("player-ui");
       const player = document.getElementById("player");
-      const roomSwitcher = document.getElementById("room-switcher");
       const unmuteBtn = document.getElementById("unmute-btn");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
@@ -271,13 +233,13 @@
       function resolveRoom() {
         const raw = new URLSearchParams(window.location.search).get("room");
         if (raw === null || raw.trim() === "") {
-          return { ok: true, room: DEFAULT_ROOM };
+          return { ok: true, room: DEFAULT_ROOM, explicit: false };
         }
         const cleaned = raw.trim().replace(/\.hang$/i, "");
         if (!ROOM_PATTERN.test(cleaned)) {
-          return { ok: false, raw: raw.trim() };
+          return { ok: false, raw: raw.trim(), explicit: true };
         }
-        return { ok: true, room: cleaned };
+        return { ok: true, room: cleaned, explicit: true };
       }
 
       const resolved = resolveRoom();
@@ -288,7 +250,7 @@
         setStatus(
           true,
           "Invalid room name",
-          "Use letters, numbers, dots, underscores, or hyphens (e.g. ?room=braingap)."
+          "Use letters, numbers, dots, underscores, or hyphens (e.g. ?room=movie2)."
         );
         throw new Error("Invalid room parameter");
       }
@@ -634,16 +596,86 @@
         }
       }
 
+      let currentLiveRooms = [];
+      let switchRoom = () => {};
+
+      function ensureRoomSwitcher() {
+        const root = playerUi.shadowRoot;
+        if (!root) return null;
+        let nav = root.getElementById("moqqing-rooms");
+        if (!nav) {
+          const container = root.querySelector(".player");
+          if (!container) return null;
+          nav = document.createElement("nav");
+          nav.id = "moqqing-rooms";
+          nav.className = "moqqing-rooms";
+          nav.setAttribute("aria-label", "Live rooms");
+          nav.hidden = true;
+
+          qualityObserver?.disconnect();
+          try {
+            container.appendChild(nav);
+          } finally {
+            observeQualityRoot();
+          }
+        }
+        return nav;
+      }
+
+      function renderRoomSwitcher(liveRooms = currentLiveRooms) {
+        currentLiveRooms = liveRooms;
+        const nav = ensureRoomSwitcher();
+        if (!nav) return;
+
+        // Show switcher whenever at least one room is live (auto-hides with player chrome).
+        const key = `${room}|${liveRooms.join(",")}`;
+        if (nav.dataset.renderKey === key) return;
+
+        qualityObserver?.disconnect();
+        try {
+          nav.dataset.renderKey = key;
+          if (liveRooms.length === 0) {
+            nav.hidden = true;
+            nav.replaceChildren();
+            return;
+          }
+          nav.replaceChildren(
+            ...liveRooms.map((name) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "moqqing-room-chip";
+              btn.setAttribute("aria-pressed", String(name === room));
+
+              const dot = document.createElement("span");
+              dot.className = "moqqing-room-dot";
+              dot.setAttribute("aria-hidden", "true");
+              btn.append(dot, document.createTextNode(name));
+
+              btn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                switchRoom(name, true);
+              });
+              return btn;
+            })
+          );
+          nav.hidden = false;
+        } finally {
+          observeQualityRoot();
+        }
+      }
+
       function attachQualityObserver() {
         const root = playerUi.shadowRoot;
         if (!root || qualityObserver) return;
         qualityObserver = new MutationObserver(() => {
           enhanceQualityMenu();
           renderViewerCount();
+          renderRoomSwitcher();
         });
         observeQualityRoot();
         enhanceQualityMenu();
         renderViewerCount();
+        renderRoomSwitcher();
       }
 
       function stripPlayerBlur() {
@@ -674,6 +706,58 @@
           }
           .moqqing-viewers-icon {
             color: #f87171;
+            flex-shrink: 0;
+          }
+          .moqqing-rooms {
+            position: absolute;
+            top: 0.75rem;
+            left: 0.75rem;
+            z-index: 3;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 200ms ease;
+          }
+          .moqqing-rooms[hidden] {
+            display: none;
+          }
+          .player--chrome .moqqing-rooms,
+          .moqqing-rooms:focus-within {
+            opacity: 1;
+            pointer-events: auto;
+          }
+          .moqqing-room-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            height: 2rem;
+            padding: 0 0.7rem;
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            background: rgba(10, 14, 24, 0.76);
+            backdrop-filter: blur(8px);
+            color: rgba(255, 255, 255, 0.75);
+            font: 600 0.78rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            cursor: pointer;
+            transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+          }
+          .moqqing-room-chip:hover {
+            color: #fff;
+            border-color: rgba(255, 255, 255, 0.35);
+            background: rgba(15, 23, 42, 0.9);
+          }
+          .moqqing-room-chip[aria-pressed="true"] {
+            color: #fff;
+            border-color: rgba(56, 189, 248, 0.65);
+            background: rgba(15, 23, 42, 0.92);
+          }
+          .moqqing-room-dot {
+            width: 0.45rem;
+            height: 0.45rem;
+            border-radius: 50%;
+            background: #ef4444;
             flex-shrink: 0;
           }
         `;
@@ -915,62 +999,58 @@
         connectPresence();
       })();
 
-      // Inside Discord Activity (no address bar), discover live rooms via /announced/movie
-      // and show a minimal switcher when multiple rooms are active.
-      if (isDiscord && ANNOUNCED_URL) {
-        let userPickedRoom = false;
+      // Dynamically discover all live rooms from moq-relay's /announced/movie endpoint
+      // on both web and Discord Activity (never hardcoding stream keys in public code).
+      (() => {
+        let userPickedRoom = resolved.explicit;
 
-        function switchRoom(nextRoom, manual = false) {
+        switchRoom = (nextRoom, manual = false) => {
           if (!ROOM_PATTERN.test(nextRoom) || nextRoom === room) return;
           if (manual) userPickedRoom = true;
           room = nextRoom;
           broadcastName = `${room}.hang`;
+          document.title = room === DEFAULT_ROOM ? "moqqing" : `${room} · moqqing`;
+          if (!isDiscord && manual) {
+            const nextUrl = new URL(window.location.href);
+            if (room === DEFAULT_ROOM) nextUrl.searchParams.delete("room");
+            else nextUrl.searchParams.set("room", room);
+            window.history.replaceState(null, "", nextUrl);
+          }
           player.setAttribute("name", broadcastName);
           reconnectPresenceRoom();
+          renderRoomSwitcher(currentLiveRooms);
           updateFromPlayer();
-        }
+        };
 
-        async function refreshDiscordRooms() {
+        async function refreshLiveRooms() {
           try {
             const res = await fetch(ANNOUNCED_URL, { cache: "no-store" });
             if (!res.ok) return;
             const text = await res.text();
-            const liveRooms = text
-              .split(/\r?\n/)
-              .map((line) => line.trim().replace(/\.hang$/i, ""))
-              .filter((name) => ROOM_PATTERN.test(name));
+            const liveRooms = Array.from(
+              new Set(
+                text
+                  .split(/\r?\n/)
+                  .map((line) => line.trim().replace(/\.hang$/i, ""))
+                  .filter((name) => ROOM_PATTERN.test(name))
+              )
+            );
 
+            // If user opened default root (no explicit ?room=) and current room is offline
+            // while a friend's room is live, switch automatically.
             if (!userPickedRoom && liveRooms.length > 0 && !liveRooms.includes(room)) {
               switchRoom(liveRooms[0], false);
             }
 
-            if (liveRooms.length > 1) {
-              roomSwitcher.replaceChildren(
-                ...liveRooms.map((name) => {
-                  const btn = document.createElement("button");
-                  btn.type = "button";
-                  btn.className = "room-chip";
-                  btn.textContent = name;
-                  btn.setAttribute("aria-pressed", String(name === room));
-                  btn.addEventListener("click", () => {
-                    switchRoom(name, true);
-                    refreshDiscordRooms();
-                  });
-                  return btn;
-                })
-              );
-              roomSwitcher.hidden = false;
-            } else {
-              roomSwitcher.hidden = true;
-            }
+            renderRoomSwitcher(liveRooms);
           } catch {
             // Ignore transient fetch errors
           }
         }
 
-        refreshDiscordRooms();
-        window.setInterval(refreshDiscordRooms, 10_000);
-      }
+        refreshLiveRooms();
+        window.setInterval(refreshLiveRooms, 8_000);
+      })();
     </script>
   </body>
 </html>
