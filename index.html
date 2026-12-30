@@ -153,6 +153,39 @@
         border-color: var(--accent);
       }
 
+      .viewer-pill {
+        position: absolute;
+        inset-block-start: 1rem;
+        inset-inline-start: 1rem;
+        z-index: 11;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.35rem 0.7rem;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: rgba(15, 23, 42, 0.78);
+        color: var(--text);
+        font-size: 0.8rem;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: -0.01em;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      .viewer-pill[hidden] {
+        display: none;
+      }
+
+      .viewer-dot {
+        width: 0.45rem;
+        height: 0.45rem;
+        border-radius: 50%;
+        background: #22c55e;
+        flex: none;
+      }
+
       :where(a, button):focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: 2px;
@@ -173,6 +206,11 @@
         Click anywhere to unmute
       </button>
 
+      <div id="viewer-pill" class="viewer-pill" role="status" aria-live="polite" hidden>
+        <span class="viewer-dot" aria-hidden="true"></span>
+        <span id="viewer-count"></span>
+      </div>
+
       <div id="status-overlay" class="status-overlay" role="status" aria-live="polite" hidden>
         <div class="status-card">
           <p id="status-heading" class="status-heading"></p>
@@ -186,12 +224,15 @@
       import "https://esm.sh/@moq/watch@0.22.1/ui";
 
       const RELAY_URL = "https://relay.moqqing.com/movie";
+      const PRESENCE_URL = "wss://presence.moqqing.com/ws";
       const DEFAULT_ROOM = "night";
       const ROOM_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
       const playerUi = document.getElementById("player-ui");
       const player = document.getElementById("player");
       const unmuteBtn = document.getElementById("unmute-btn");
+      const viewerPill = document.getElementById("viewer-pill");
+      const viewerCount = document.getElementById("viewer-count");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
       const detail = document.getElementById("status-detail");
@@ -649,6 +690,96 @@
           window.setInterval(updateFromPlayer, 750);
         }
       });
+
+      // Live per-room viewer count via Cloudflare Durable Object WebSocket.
+      // Fails silently (badge stays hidden) if presence endpoint is offline.
+      (() => {
+        let ws = null;
+        let pingTimer = null;
+        let reconnectTimer = null;
+        let retryMs = 2000;
+        let closing = false;
+
+        function setCount(n) {
+          if (typeof n === "number" && Number.isFinite(n) && n > 0) {
+            viewerCount.textContent = `${n} watching`;
+            viewerPill.hidden = false;
+          } else {
+            viewerPill.hidden = true;
+          }
+        }
+
+        function clearTimers() {
+          if (pingTimer) {
+            window.clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          if (reconnectTimer) {
+            window.clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+        }
+
+        function connectPresence() {
+          if (closing) return;
+          clearTimers();
+          try {
+            ws = new WebSocket(`${PRESENCE_URL}?room=${encodeURIComponent(room)}`);
+          } catch {
+            return;
+          }
+
+          ws.addEventListener("open", () => {
+            retryMs = 2000;
+            pingTimer = window.setInterval(() => {
+              if (ws?.readyState === WebSocket.OPEN) {
+                try {
+                  ws.send("ping");
+                } catch {
+                  // Ignore send errors on closing socket
+                }
+              }
+            }, 30_000);
+          });
+
+          ws.addEventListener("message", (event) => {
+            if (event.data === "pong") return;
+            try {
+              const data = JSON.parse(event.data);
+              setCount(data?.count);
+            } catch {
+              // Ignore malformed frames
+            }
+          });
+
+          ws.addEventListener("close", () => {
+            clearTimers();
+            setCount(0);
+            if (!closing) {
+              reconnectTimer = window.setTimeout(connectPresence, retryMs);
+              retryMs = Math.min(retryMs * 2, 30_000);
+            }
+          });
+
+          ws.addEventListener("error", () => {
+            // Close event handles cleanup and backoff reconnect.
+          });
+        }
+
+        window.addEventListener("pagehide", () => {
+          closing = true;
+          clearTimers();
+          if (ws && ws.readyState <= WebSocket.OPEN) {
+            try {
+              ws.close(1000, "Page closed");
+            } catch {
+              // Ignore
+            }
+          }
+        });
+
+        connectPresence();
+      })();
     </script>
   </body>
 </html>
