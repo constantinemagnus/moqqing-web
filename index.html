@@ -9,12 +9,11 @@
       :root {
         color-scheme: only dark;
         --bg: #070a12;
-        --surface: rgba(15, 23, 42, 0.82);
-        --border: rgba(148, 163, 184, 0.22);
+        --surface: rgba(15, 23, 42, 0.92);
+        --border: rgba(148, 163, 184, 0.24);
         --text: #f1f5f9;
         --muted: #94a3b8;
         --accent: #38bdf8;
-        --live: #22c55e;
       }
 
       *,
@@ -91,7 +90,7 @@
         display: flex;
         justify-content: center;
         pointer-events: none;
-        transition: opacity 180ms ease;
+        z-index: 10;
       }
 
       .status-overlay[hidden] {
@@ -104,13 +103,12 @@
         border-radius: 0.75rem;
         background: var(--surface);
         border: 1px solid var(--border);
-        backdrop-filter: blur(10px);
         text-align: center;
       }
 
       .status-heading {
-        margin: 0 0 0.35rem;
-        font-size: 1rem;
+        margin: 0 0 0.3rem;
+        font-size: 0.95rem;
         font-weight: 600;
         letter-spacing: -0.01em;
         color: var(--text);
@@ -118,7 +116,7 @@
 
       .status-detail {
         margin: 0;
-        font-size: 0.875rem;
+        font-size: 0.85rem;
         line-height: 1.45;
         color: var(--muted);
       }
@@ -129,6 +127,30 @@
         background: rgba(148, 163, 184, 0.14);
         padding: 0.1rem 0.35rem;
         border-radius: 0.3rem;
+      }
+
+      .unmute-btn {
+        position: absolute;
+        inset-block-start: 1.25rem;
+        inset-inline-start: 50%;
+        transform: translateX(-50%);
+        z-index: 12;
+        min-block-size: 2.5rem;
+        padding: 0.5rem 1.1rem;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font: 600 0.875rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        cursor: pointer;
+      }
+
+      .unmute-btn[hidden] {
+        display: none;
+      }
+
+      .unmute-btn:hover {
+        border-color: var(--accent);
       }
 
       :where(a, button):focus-visible {
@@ -147,9 +169,13 @@
         </moq-watch>
       </moq-watch-ui>
 
-      <div id="status-overlay" class="status-overlay" role="status" aria-live="polite">
+      <button id="unmute-btn" class="unmute-btn" type="button" hidden>
+        Click anywhere to unmute
+      </button>
+
+      <div id="status-overlay" class="status-overlay" role="status" aria-live="polite" hidden>
         <div class="status-card">
-          <p id="status-heading" class="status-heading">Connecting to stream…</p>
+          <p id="status-heading" class="status-heading"></p>
           <p id="status-detail" class="status-detail"></p>
         </div>
       </div>
@@ -179,7 +205,9 @@
         document.title = `${room} · moqqing`;
       }
 
+      const playerUi = document.getElementById("player-ui");
       const player = document.getElementById("player");
+      const unmuteBtn = document.getElementById("unmute-btn");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
       const detail = document.getElementById("status-detail");
@@ -187,15 +215,64 @@
       player.setAttribute("url", RELAY_URL);
       player.setAttribute("name", broadcastName);
 
-      function setStatus(visible, titleText, detailHtml) {
+      // Detect whether the browser allows unmuted AudioContext autoplay.
+      // If blocked, start muted so video renders immediately without triggering
+      // the player's audio-stalled buffering overlay, then auto-unmute on first gesture.
+      let waitingForGestureToUnmute = false;
+      try {
+        const probe = new AudioContext();
+        if (probe.state === "suspended") {
+          waitingForGestureToUnmute = true;
+          player.setAttribute("muted", "");
+        }
+        probe.close().catch(() => {});
+      } catch {
+        // Fallback: leave default unmuted behavior
+      }
+
+      function stripPlayerBlur() {
+        const root = playerUi.shadowRoot;
+        if (!root || root.getElementById("moqqing-no-blur")) return;
+        const style = document.createElement("style");
+        style.id = "moqqing-no-blur";
+        style.textContent = `
+          .buffering {
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+            background-color: transparent !important;
+          }
+        `;
+        root.appendChild(style);
+      }
+
+      function unlockAudio() {
+        if (!waitingForGestureToUnmute) return;
+        waitingForGestureToUnmute = false;
+        unmuteBtn.hidden = true;
+        player.muted = false;
+        const ctx = player.audio?.out?.context?.peek?.();
+        if (ctx && ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
+        window.removeEventListener("pointerdown", unlockAudio, true);
+        window.removeEventListener("keydown", unlockAudio, true);
+      }
+
+      if (waitingForGestureToUnmute) {
+        window.addEventListener("pointerdown", unlockAudio, true);
+        window.addEventListener("keydown", unlockAudio, true);
+        unmuteBtn.addEventListener("click", unlockAudio);
+      }
+
+      function setStatus(visible, titleText, detailNode) {
         overlay.hidden = !visible;
         if (visible) {
           heading.textContent = titleText;
           detail.replaceChildren();
-          if (typeof detailHtml === "string") {
-            detail.textContent = detailHtml;
-          } else if (detailHtml instanceof Node) {
-            detail.appendChild(detailHtml);
+          if (typeof detailNode === "string") {
+            detail.textContent = detailNode;
+          } else if (detailNode instanceof Node) {
+            detail.appendChild(detailNode);
           }
         }
       }
@@ -209,8 +286,6 @@
         return frag;
       }
 
-      setStatus(true, "Connecting…", offlineDetail(room));
-
       function updateFromPlayer() {
         const broadcastStatus = player.broadcast?.out?.status?.peek?.();
         const connErr = player.out?.connection?.peek?.()?.error?.peek?.() ?? player.connection?.error?.peek?.();
@@ -218,19 +293,29 @@
 
         if (broadcastStatus === "live" || broadcastStatus === "loading") {
           setStatus(false, "", "");
+          unmuteBtn.hidden = !(waitingForGestureToUnmute && broadcastStatus === "live" && player.muted);
         } else if (broadcastStatus === "offline") {
+          unmuteBtn.hidden = true;
           setStatus(true, "No host is live right now", offlineDetail(room));
         } else if (broadcastStatus === "error" || connErr || broadcastErr) {
+          unmuteBtn.hidden = true;
           const msg = (broadcastErr || connErr)?.message || "Could not reach relay.moqqing.com.";
           setStatus(true, "Connection error", msg);
         } else if (broadcastStatus === "unsupported") {
+          unmuteBtn.hidden = true;
           setStatus(true, "Unsupported stream format", "Try Chrome, Edge, Brave, or Safari.");
         } else {
-          setStatus(true, "Connecting…", offlineDetail(room));
+          unmuteBtn.hidden = true;
+          setStatus(false, "", "");
         }
       }
 
+      customElements.whenDefined("moq-watch-ui").then(stripPlayerBlur);
+
       customElements.whenDefined("moq-watch").then(() => {
+        if (!waitingForGestureToUnmute) {
+          player.muted = false;
+        }
         updateFromPlayer();
         const statusSig = player.broadcast?.out?.status;
         if (statusSig && typeof statusSig.subscribe === "function") {
