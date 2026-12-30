@@ -187,23 +187,7 @@
 
       const RELAY_URL = "https://relay.moqqing.com/movie";
       const DEFAULT_ROOM = "night";
-
-      function resolveRoom() {
-        const raw = new URLSearchParams(window.location.search).get("room");
-        if (!raw) return DEFAULT_ROOM;
-        const cleaned = raw.trim().replace(/\.hang$/i, "");
-        if (!cleaned || !/^[a-zA-Z0-9._-]+$/.test(cleaned) || cleaned.startsWith(".")) {
-          return DEFAULT_ROOM;
-        }
-        return cleaned;
-      }
-
-      const room = resolveRoom();
-      const broadcastName = `${room}.hang`;
-
-      if (room !== DEFAULT_ROOM) {
-        document.title = `${room} · moqqing`;
-      }
+      const ROOM_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
       const playerUi = document.getElementById("player-ui");
       const player = document.getElementById("player");
@@ -212,12 +196,58 @@
       const heading = document.getElementById("status-heading");
       const detail = document.getElementById("status-detail");
 
+      function setStatus(visible, titleText, detailNode) {
+        overlay.hidden = !visible;
+        if (visible) {
+          heading.textContent = titleText;
+          detail.replaceChildren();
+          if (typeof detailNode === "string") {
+            detail.textContent = detailNode;
+          } else if (detailNode instanceof Node) {
+            detail.appendChild(detailNode);
+          }
+        }
+      }
+
+      function resolveRoom() {
+        const raw = new URLSearchParams(window.location.search).get("room");
+        if (raw === null || raw.trim() === "") {
+          return { ok: true, room: DEFAULT_ROOM };
+        }
+        const cleaned = raw.trim().replace(/\.hang$/i, "");
+        if (!ROOM_PATTERN.test(cleaned)) {
+          return { ok: false, raw: raw.trim() };
+        }
+        return { ok: true, room: cleaned };
+      }
+
+      const resolved = resolveRoom();
+      if (!resolved.ok) {
+        document.title = "Invalid room · moqqing";
+        player.removeAttribute("url");
+        player.removeAttribute("name");
+        setStatus(
+          true,
+          "Invalid room name",
+          "Use letters, numbers, dots, underscores, or hyphens (e.g. ?room=braingap)."
+        );
+        throw new Error("Invalid room parameter");
+      }
+
+      const room = resolved.room;
+      const broadcastName = `${room}.hang`;
+
+      if (room !== DEFAULT_ROOM) {
+        document.title = `${room} · moqqing`;
+      }
+
       player.setAttribute("url", RELAY_URL);
       player.setAttribute("name", broadcastName);
 
-      // Detect whether the browser allows unmuted AudioContext autoplay.
+      // Probe whether unmuted AudioContext autoplay is permitted.
       // If blocked, start muted so video renders immediately without triggering
-      // the player's audio-stalled buffering overlay, then auto-unmute on first gesture.
+      // an audio-stalled buffering state, then keep unmute retryable until
+      // the real player AudioContext is actually running.
       let waitingForGestureToUnmute = false;
       try {
         const probe = new AudioContext();
@@ -245,36 +275,46 @@
         root.appendChild(style);
       }
 
-      function unlockAudio() {
-        if (!waitingForGestureToUnmute) return;
+      function finishAudioUnlock() {
         waitingForGestureToUnmute = false;
         unmuteBtn.hidden = true;
+        window.removeEventListener("click", unlockAudio, true);
+        window.removeEventListener("pointerup", unlockAudio, true);
+      }
+
+      async function unlockAudio() {
+        if (!waitingForGestureToUnmute) return;
         player.muted = false;
         const ctx = player.audio?.out?.context?.peek?.();
-        if (ctx && ctx.state === "suspended") {
-          ctx.resume().catch(() => {});
+        if (!ctx) {
+          // AudioContext may initialize right after unmuting; keep retryable until running
+          window.setTimeout(() => {
+            const lateCtx = player.audio?.out?.context?.peek?.();
+            if (lateCtx && lateCtx.state === "running") {
+              finishAudioUnlock();
+            } else {
+              updateFromPlayer();
+            }
+          }, 250);
+          return;
         }
-        window.removeEventListener("pointerdown", unlockAudio, true);
-        window.removeEventListener("keydown", unlockAudio, true);
+        try {
+          if (ctx.state === "suspended") {
+            await ctx.resume();
+          }
+          if (ctx.state === "running") {
+            finishAudioUnlock();
+          }
+        } catch {
+          // Keep button visible and listeners attached for retry
+        }
+        updateFromPlayer();
       }
 
       if (waitingForGestureToUnmute) {
-        window.addEventListener("pointerdown", unlockAudio, true);
-        window.addEventListener("keydown", unlockAudio, true);
+        window.addEventListener("click", unlockAudio, true);
+        window.addEventListener("pointerup", unlockAudio, true);
         unmuteBtn.addEventListener("click", unlockAudio);
-      }
-
-      function setStatus(visible, titleText, detailNode) {
-        overlay.hidden = !visible;
-        if (visible) {
-          heading.textContent = titleText;
-          detail.replaceChildren();
-          if (typeof detailNode === "string") {
-            detail.textContent = detailNode;
-          } else if (detailNode instanceof Node) {
-            detail.appendChild(detailNode);
-          }
-        }
       }
 
       function offlineDetail(roomName) {
@@ -288,39 +328,73 @@
 
       function updateFromPlayer() {
         const broadcastStatus = player.broadcast?.out?.status?.peek?.();
-        const connErr = player.out?.connection?.peek?.()?.error?.peek?.() ?? player.connection?.error?.peek?.();
+        const activeConn = player.out?.connection?.peek?.() ?? player.connection;
+        const connErr = activeConn?.error?.peek?.();
         const broadcastErr = player.broadcast?.out?.error?.peek?.();
+        const videoErr = player.video?.out?.error?.peek?.();
+        const audioErr = player.audio?.out?.error?.peek?.();
+        const audioCtx = player.audio?.out?.context?.peek?.();
 
-        if (broadcastStatus === "live" || broadcastStatus === "loading") {
-          setStatus(false, "", "");
-          unmuteBtn.hidden = !(waitingForGestureToUnmute && broadcastStatus === "live" && player.muted);
-        } else if (broadcastStatus === "offline") {
+        if (waitingForGestureToUnmute && audioCtx?.state === "running" && !player.muted) {
+          finishAudioUnlock();
+        }
+
+        // Priority 1: Connection, broadcast, or fatal decode errors (never masked by loading/offline)
+        if (broadcastStatus === "unsupported") {
           unmuteBtn.hidden = true;
-          setStatus(true, "No host is live right now", offlineDetail(room));
-        } else if (broadcastStatus === "error" || connErr || broadcastErr) {
+          setStatus(true, "Unsupported stream format", "Try Chrome, Edge, Brave, or Safari.");
+        } else if (connErr || broadcastErr || broadcastStatus === "error") {
           unmuteBtn.hidden = true;
           const msg = (broadcastErr || connErr)?.message || "Could not reach relay.moqqing.com.";
           setStatus(true, "Connection error", msg);
-        } else if (broadcastStatus === "unsupported") {
+        } else if (videoErr) {
           unmuteBtn.hidden = true;
-          setStatus(true, "Unsupported stream format", "Try Chrome, Edge, Brave, or Safari.");
+          setStatus(true, "Video decode error", videoErr.message || "Try Chrome, Edge, Brave, or Safari.");
+        } else if (audioErr) {
+          unmuteBtn.hidden = true;
+          setStatus(true, "Audio decode error", audioErr.message || "Unable to decode audio track.");
+        } else if (broadcastStatus === "offline") {
+          unmuteBtn.hidden = true;
+          setStatus(true, "No host is live right now", offlineDetail(room));
+        } else if (broadcastStatus === "live") {
+          setStatus(false, "", "");
+          const audioStillBlocked = waitingForGestureToUnmute && (player.muted || audioCtx?.state === "suspended");
+          unmuteBtn.hidden = !audioStillBlocked;
         } else {
           unmuteBtn.hidden = true;
           setStatus(false, "", "");
         }
       }
 
-      customElements.whenDefined("moq-watch-ui").then(stripPlayerBlur);
+      function watchSignal(sig) {
+        if (sig && typeof sig.subscribe === "function") {
+          sig.subscribe(() => updateFromPlayer());
+          return true;
+        }
+        return false;
+      }
+
+      customElements.whenDefined("moq-watch-ui").then(() => {
+        stripPlayerBlur();
+        queueMicrotask(stripPlayerBlur);
+      });
 
       customElements.whenDefined("moq-watch").then(() => {
         if (!waitingForGestureToUnmute) {
           player.muted = false;
         }
         updateFromPlayer();
-        const statusSig = player.broadcast?.out?.status;
-        if (statusSig && typeof statusSig.subscribe === "function") {
-          statusSig.subscribe(() => updateFromPlayer());
-        } else {
+
+        const subscribed = [
+          watchSignal(player.broadcast?.out?.status),
+          watchSignal(player.broadcast?.out?.error),
+          watchSignal(player.video?.out?.error),
+          watchSignal(player.audio?.out?.error),
+          watchSignal(player.audio?.out?.context),
+          watchSignal(player.out?.connection),
+          watchSignal(player.connection?.error),
+        ];
+        if (!subscribed.every(Boolean)) {
           window.setInterval(updateFromPlayer, 750);
         }
       });
