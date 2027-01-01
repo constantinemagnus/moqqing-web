@@ -848,10 +848,13 @@
       // Restore persisted volume cleanly
       let lastNonZeroVolume = 1;
       try {
-        const saved = Number(localStorage.getItem(VOLUME_KEY));
-        if (Number.isFinite(saved) && saved >= 0 && saved <= 1) {
-          video.volume = saved;
-          if (saved > 0) lastNonZeroVolume = saved;
+        const rawSaved = localStorage.getItem(VOLUME_KEY);
+        if (rawSaved !== null && rawSaved !== "") {
+          const saved = Number(rawSaved);
+          if (Number.isFinite(saved) && saved >= 0 && saved <= 1) {
+            video.volume = saved;
+            if (saved > 0) lastNonZeroVolume = saved;
+          }
         }
       } catch {
         // Ignore storage restrictions
