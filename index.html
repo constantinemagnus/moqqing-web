@@ -2,18 +2,23 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070a12'/%3E%3Cpath fill='%2338bdf8' d='M11 8.5v15l13-7.5-13-7.5Z'/%3E%3C/svg%3E" />
     <title>moqqing</title>
     <style>
       :root {
         color-scheme: only dark;
         --bg: #070a12;
-        --surface: rgba(15, 23, 42, 0.92);
+        --surface: rgba(12, 18, 32, 0.9);
+        --surface-strong: rgba(15, 23, 42, 0.96);
         --border: rgba(148, 163, 184, 0.24);
+        --border-strong: rgba(255, 255, 255, 0.36);
         --text: #f1f5f9;
         --muted: #94a3b8;
         --accent: #38bdf8;
+        --live: #ef4444;
+        --hdr: #f59e0b;
       }
 
       *,
@@ -42,16 +47,16 @@
         }
       }
 
-      .visually-hidden {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        padding: 0;
-        margin: -1px;
-        overflow: hidden;
-        clip-path: inset(50%);
-        white-space: nowrap;
-        border: 0;
+      .visually-hidden:where(:not(:focus-within, :active)) {
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        width: 1px !important;
+        height: 1px !important;
+        margin: -1px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        white-space: nowrap !important;
       }
 
       main {
@@ -59,31 +64,462 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: var(--bg);
+        background: #000;
       }
 
-      moq-watch-ui {
+      .player {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        background: #000;
+        user-select: none;
+        overflow: hidden;
+      }
+
+      .player:not(.player--chrome) {
+        cursor: none;
+      }
+
+      .player-video {
         display: block;
         width: 100%;
         height: 100%;
-      }
-
-      moq-watch {
-        display: block;
-        width: 100%;
-        height: 100%;
-      }
-
-      moq-watch canvas {
-        display: block;
-        width: 100%;
-        height: 100%;
-        max-width: 100%;
-        max-height: 100%;
         object-fit: contain;
         background: #000;
       }
 
+      /* Top-left dynamic live room switcher */
+      .room-switcher {
+        position: absolute;
+        inset-block-start: 0.75rem;
+        inset-inline-start: 0.75rem;
+        z-index: 6;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 180ms ease;
+      }
+
+      .room-switcher[hidden] {
+        display: none;
+      }
+
+      .player--chrome .room-switcher,
+      .room-switcher:focus-within {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      .room-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        min-block-size: 2rem;
+        padding: 0.25rem 0.75rem;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(10, 14, 24, 0.78);
+        backdrop-filter: blur(8px);
+        color: rgba(255, 255, 255, 0.78);
+        font: 600 0.8rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        cursor: pointer;
+        transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+      }
+
+      .room-chip:hover {
+        color: #fff;
+        border-color: var(--border-strong);
+        background: var(--surface-strong);
+      }
+
+      .room-chip[aria-pressed="true"] {
+        color: #fff;
+        border-color: rgba(56, 189, 248, 0.7);
+        background: var(--surface-strong);
+      }
+
+      .room-dot {
+        width: 0.45rem;
+        height: 0.45rem;
+        border-radius: 50%;
+        background: var(--live);
+        flex-shrink: 0;
+      }
+
+      /* Optional stats HUD (top-right) */
+      .stats-hud {
+        position: absolute;
+        inset-block-start: 0.75rem;
+        inset-inline-end: 0.75rem;
+        z-index: 7;
+        min-inline-size: 16rem;
+        max-inline-size: min(22rem, calc(100% - 1.5rem));
+        padding: 0.65rem 0.85rem;
+        border-radius: 0.65rem;
+        border: 1px solid var(--border);
+        background: rgba(7, 10, 18, 0.84);
+        backdrop-filter: blur(10px);
+        color: var(--text);
+        font: 500 0.75rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .stats-hud[hidden] {
+        display: none;
+      }
+
+      .stats-grid {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 0.2rem 0.75rem;
+        margin: 0;
+      }
+
+      .stats-grid dt {
+        color: var(--muted);
+      }
+
+      .stats-grid dd {
+        margin: 0;
+        text-align: end;
+        color: var(--text);
+        overflow-wrap: anywhere;
+      }
+
+      /* Bottom player control bar */
+      .controls-bar {
+        position: absolute;
+        inset-inline: 0;
+        inset-block-end: 0;
+        z-index: 6;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 2.25rem 0.85rem 0.7rem;
+        background: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.35) 55%, transparent);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 180ms ease;
+      }
+
+      .player--chrome .controls-bar,
+      .controls-bar:focus-within {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      .controls-group {
+        display: flex;
+        align-items: center;
+        gap: 0.35rem;
+        min-width: 0;
+      }
+
+      .ctrl-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.35rem;
+        min-inline-size: 2.5rem;
+        min-block-size: 2.5rem;
+        padding: 0 0.55rem;
+        border: 0;
+        border-radius: 0.5rem;
+        background: transparent;
+        color: rgba(255, 255, 255, 0.92);
+        font: 600 0.8125rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        cursor: pointer;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+
+      .ctrl-btn:hover {
+        background: rgba(255, 255, 255, 0.14);
+        color: #fff;
+      }
+
+      .ctrl-btn[aria-pressed="true"] {
+        color: var(--accent);
+      }
+
+      .ctrl-btn[hidden] {
+        display: none;
+      }
+
+      .ctrl-btn svg {
+        width: 1.25rem;
+        height: 1.25rem;
+        flex-shrink: 0;
+      }
+
+      .ctrl-btn svg[hidden] {
+        display: none;
+      }
+
+      /* Volume group */
+      .volume-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.2rem;
+      }
+
+      .volume-slider {
+        --slider-track-size: 0.28rem;
+        --slider-thumb-size: 0.85rem;
+        --slider-track-radius: 999px;
+        --slider-thumb-radius: 50%;
+        --slider-track-color: rgba(255, 255, 255, 0.32);
+        --slider-fill-color: #ffffff;
+        --slider-thumb-color: #ffffff;
+        --slider-direction: to right;
+
+        --attr-min: attr(min type(<number>), 0);
+        --attr-max: attr(max type(<number>), 100);
+        --control-value: attr(value type(<number>), 100);
+        --slider-progress: calc(progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%);
+
+        appearance: none;
+        inline-size: 5rem;
+        block-size: 2.5rem;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        cursor: pointer;
+      }
+
+      @supports not (opacity: progress(1, 0, 100)) {
+        .volume-slider {
+          --slider-progress: calc((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min)) * 100%);
+        }
+      }
+
+      .volume-slider::-webkit-slider-runnable-track {
+        block-size: var(--slider-track-size);
+        border: 0;
+        border-radius: var(--slider-track-radius);
+        background: linear-gradient(
+          var(--slider-direction),
+          var(--slider-fill-color) var(--slider-progress),
+          var(--slider-track-color) var(--slider-progress)
+        );
+      }
+
+      .volume-slider::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        inline-size: var(--slider-thumb-size);
+        block-size: var(--slider-thumb-size);
+        margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+        border: 0;
+        border-radius: var(--slider-thumb-radius);
+        background: var(--slider-thumb-color);
+      }
+
+      .volume-slider::-moz-range-track {
+        block-size: var(--slider-track-size);
+        border: 0;
+        border-radius: var(--slider-track-radius);
+        background: var(--slider-track-color);
+      }
+
+      .volume-slider::-moz-range-progress {
+        block-size: var(--slider-track-size);
+        border-radius: var(--slider-track-radius);
+        background: var(--slider-fill-color);
+      }
+
+      .volume-slider::-moz-range-thumb {
+        inline-size: var(--slider-thumb-size);
+        block-size: var(--slider-thumb-size);
+        border: 0;
+        border-radius: var(--slider-thumb-radius);
+        background: var(--slider-thumb-color);
+      }
+
+      .volume-slider:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+        border-radius: 0.35rem;
+      }
+
+      /* LIVE & HDR badges + viewer count */
+      .live-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        min-block-size: 2rem;
+        padding: 0 0.6rem;
+        border: 0;
+        border-radius: 0.45rem;
+        background: transparent;
+        color: #fff;
+        font: 700 0.75rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        letter-spacing: 0.04em;
+        cursor: pointer;
+      }
+
+      .live-btn:hover {
+        background: rgba(255, 255, 255, 0.12);
+      }
+
+      .live-btn[hidden] {
+        display: none;
+      }
+
+      .live-dot {
+        width: 0.5rem;
+        height: 0.5rem;
+        border-radius: 50%;
+        background: var(--live);
+        flex-shrink: 0;
+      }
+
+      .live-btn--behind .live-dot {
+        background: var(--hdr);
+      }
+
+      .hdr-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.2rem 0.42rem;
+        border-radius: 0.3rem;
+        border: 1px solid rgba(245, 158, 11, 0.55);
+        background: rgba(245, 158, 11, 0.16);
+        color: #fde68a;
+        font: 700 0.68rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        letter-spacing: 0.05em;
+      }
+
+      .hdr-badge[hidden] {
+        display: none;
+      }
+
+      .viewer-count {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+        min-block-size: 2rem;
+        padding: 0 0.35rem;
+        font-size: 0.8125rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: rgba(255, 255, 255, 0.9);
+      }
+
+      .viewer-count[hidden] {
+        display: none;
+      }
+
+      .viewer-count-icon {
+        color: #f87171;
+        flex-shrink: 0;
+      }
+
+      /* Quality popover menu */
+      #quality-btn {
+        anchor-name: --quality-btn;
+      }
+
+      .quality-popover {
+        margin: 0;
+        padding: 0.4rem;
+        min-inline-size: 14.5rem;
+        max-inline-size: min(20rem, calc(100vw - 1.5rem));
+        border-radius: 0.75rem;
+        border: 1px solid var(--border);
+        background: var(--surface-strong);
+        color: var(--text);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        position: fixed;
+        inset: auto 0.85rem 4rem auto;
+      }
+
+      @supports (position-anchor: --quality-btn) and (bottom: anchor(top)) {
+        .quality-popover {
+          position-anchor: --quality-btn;
+          inset: auto;
+          bottom: calc(anchor(top) + 0.5rem);
+          right: anchor(right);
+          position-try-fallbacks: flip-inline, flip-block;
+        }
+      }
+
+      @supports not selector(:popover-open) {
+        .quality-popover:not(.\:popover-open) {
+          display: none;
+        }
+      }
+
+      .quality-popover:is(:popover-open, .\:popover-open) {
+        display: block;
+      }
+
+      .quality-header {
+        margin: 0;
+        padding: 0.35rem 0.6rem 0.45rem;
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+
+      .quality-list {
+        display: flex;
+        flex-direction: column;
+        gap: 0.15rem;
+      }
+
+      .quality-row {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.15rem;
+        inline-size: 100%;
+        min-block-size: 2.5rem;
+        padding: 0.45rem 0.65rem;
+        border: 0;
+        border-radius: 0.5rem;
+        background: transparent;
+        color: var(--text);
+        text-align: start;
+        cursor: pointer;
+        font-family: inherit;
+      }
+
+      .quality-row:hover {
+        background: rgba(255, 255, 255, 0.1);
+      }
+
+      .quality-row[aria-checked="true"] {
+        background: rgba(56, 189, 248, 0.16);
+      }
+
+      .quality-row-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.6rem;
+        inline-size: 100%;
+        font-size: 0.85rem;
+        font-weight: 600;
+      }
+
+      .quality-row-check {
+        color: var(--accent);
+        font-size: 0.75rem;
+        font-weight: 700;
+      }
+
+      .quality-row-sub {
+        font-size: 0.74rem;
+        color: var(--muted);
+      }
+
+      /* Floating overlays (unmute & status) */
       .status-overlay {
         position: absolute;
         inset-block-start: 1.25rem;
@@ -99,7 +535,7 @@
       }
 
       .status-card {
-        max-width: 28rem;
+        max-inline-size: 28rem;
         padding: 0.75rem 1.15rem;
         border-radius: 0.75rem;
         background: var(--surface);
@@ -140,7 +576,7 @@
         padding: 0.5rem 1.1rem;
         border-radius: 999px;
         border: 1px solid var(--border);
-        background: var(--surface);
+        background: var(--surface-strong);
         color: var(--text);
         font: 600 0.875rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         cursor: pointer;
@@ -158,44 +594,201 @@
         outline: 2px solid var(--accent);
         outline-offset: 2px;
       }
+
+      @media (pointer: coarse) {
+        .ctrl-btn {
+          min-inline-size: 2.75rem;
+          min-block-size: 2.75rem;
+        }
+        .room-chip {
+          min-block-size: 2.35rem;
+        }
+        .volume-slider {
+          display: none;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .room-switcher,
+        .controls-bar,
+        .room-chip,
+        .ctrl-btn {
+          transition: none;
+        }
+      }
     </style>
   </head>
   <body>
     <main>
       <h1 class="visually-hidden">moqqing live stream player</h1>
 
-      <moq-watch-ui id="player-ui">
-        <moq-watch id="player" delay="1s">
-          <canvas></canvas>
-        </moq-watch>
-      </moq-watch-ui>
+      <div id="player" class="player player--chrome">
+        <video id="video" class="player-video" width="1920" height="1080" playsinline></video>
 
-      <button id="unmute-btn" class="unmute-btn" type="button" hidden>
-        Click anywhere to unmute
-      </button>
+        <nav id="room-switcher" class="room-switcher" aria-label="Live rooms" hidden></nav>
 
-      <div id="status-overlay" class="status-overlay" role="status" aria-live="polite" hidden>
-        <div class="status-card">
-          <p id="status-heading" class="status-heading"></p>
-          <p id="status-detail" class="status-detail"></p>
+        <section id="stats-hud" class="stats-hud" aria-label="Stream playback statistics" hidden>
+          <dl id="stats-grid" class="stats-grid"></dl>
+        </section>
+
+        <div class="controls-bar" id="controls-bar">
+          <div class="controls-group">
+            <button id="play-btn" class="ctrl-btn" type="button" aria-label="Play">
+              <svg id="icon-play" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.68-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14Z" />
+              </svg>
+              <svg id="icon-pause" viewBox="0 0 24 24" aria-hidden="true" hidden>
+                <path fill="currentColor" d="M6 5h4v14H6V5Zm8 0h4v14h-4V5Z" />
+              </svg>
+            </button>
+
+            <div class="volume-group">
+              <button id="mute-btn" class="ctrl-btn" type="button" aria-label="Mute">
+                <svg id="icon-vol-on" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="currentColor" d="M11 5 6 9H3v6h3l5 4V5Zm4.54 3.46a1 1 0 0 1 1.41 0 5 5 0 0 1 0 7.08 1 1 0 1 1-1.41-1.42 3 3 0 0 0 0-4.24 1 1 0 0 1 0-1.42Zm2.83-2.83a1 1 0 0 1 1.41 0 9 9 0 0 1 0 12.74 1 1 0 1 1-1.41-1.42 7 7 0 0 0 0-9.9 1 1 0 0 1 0-1.42Z" />
+                </svg>
+                <svg id="icon-vol-off" viewBox="0 0 24 24" aria-hidden="true" hidden>
+                  <path fill="currentColor" d="M11 5 6 9H3v6h3l5 4V5Zm5.59 4L19 11.41 21.41 9 22.83 10.41 20.41 12.83 22.83 15.24 21.41 16.66 19 14.24 16.59 16.66 15.17 15.24 17.59 12.83 15.17 10.41 16.59 9Z" />
+                </svg>
+              </button>
+              <label for="volume-slider" class="visually-hidden">Volume</label>
+              <input
+                id="volume-slider"
+                class="volume-slider"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                value="100"
+                aria-valuetext="100%"
+              />
+            </div>
+
+            <button id="live-btn" class="live-btn" type="button" hidden>
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="live-text">LIVE</span>
+            </button>
+
+            <span id="hdr-badge" class="hdr-badge" hidden>HDR</span>
+
+            <span id="viewer-count" class="viewer-count" role="status" aria-live="polite" hidden>
+              <svg class="viewer-count-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  fill-rule="evenodd"
+                  clip-rule="evenodd"
+                  d="M10 9a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 8a6 6 0 1 1 12 0v.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V17Z"
+                />
+              </svg>
+              <span id="viewer-count-num"></span>
+            </span>
+          </div>
+
+          <div class="controls-group">
+            <button id="stats-btn" class="ctrl-btn" type="button" aria-label="Toggle stream statistics" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M4 19h16v2H4v-2Zm2-3h3V9H6v7Zm5 0h3V5h-3v11Zm5 0h3v-5h-3v5Z" />
+              </svg>
+            </button>
+
+            <button
+              id="quality-btn"
+              class="ctrl-btn"
+              type="button"
+              commandfor="quality-menu"
+              command="toggle-popover"
+              aria-label="Video quality"
+              aria-haspopup="menu"
+              hidden
+            >
+              <span id="quality-btn-label">Auto</span>
+            </button>
+
+            <button id="pip-btn" class="ctrl-btn" type="button" aria-label="Picture in Picture" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M19 11h-8v6h8v-6Zm4 8V5a2 2 0 0 0-2-2H3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2Zm-2 0H3V5h18v14Z" />
+              </svg>
+            </button>
+
+            <button id="fs-btn" class="ctrl-btn" type="button" aria-label="Enter fullscreen">
+              <svg id="icon-fs-enter" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M7 14H5v5h5v-2H7v-3Zm-2-4h2V7h3V5H5v5Zm12 7h-3v2h5v-5h-2v3ZM14 5v2h3v3h2V5h-5Z" />
+              </svg>
+              <svg id="icon-fs-exit" viewBox="0 0 24 24" aria-hidden="true" hidden>
+                <path fill="currentColor" d="M5 16h3v3h2v-5H5v2Zm3-8H5v2h5V5H8v3Zm6 11h2v-3h3v-2h-5v5Zm2-11V5h-2v5h5V8h-3Z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="quality-menu" class="quality-popover" popover="auto" role="menu" aria-label="Video quality">
+          <p class="quality-header">Quality</p>
+          <div id="quality-list" class="quality-list"></div>
+        </div>
+
+        <button id="unmute-btn" class="unmute-btn" type="button" hidden>
+          Click anywhere to unmute
+        </button>
+
+        <div id="status-overlay" class="status-overlay" role="status" aria-live="polite" hidden>
+          <div class="status-card">
+            <p id="status-heading" class="status-heading"></p>
+            <p id="status-detail" class="status-detail"></p>
+          </div>
         </div>
       </div>
     </main>
 
     <script type="module">
-      import { assets } from "./vendor/moqqing-deps.js";
+      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js";
 
-      // Load AudioWorklet & WASM from same-origin static files.
-      assets(new URL("./vendor/watch-assets/", window.location.href));
+      // Conditional polyfills for browsers lacking native Popover or Invoker Commands support.
+      if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
+        import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+      }
+      if (!("commandForElement" in HTMLButtonElement.prototype)) {
+        import("https://esm.run/invokers-polyfill").catch(() => {});
+      }
 
       const RELAY_URL = "https://relay.moqqing.com/movie";
       const PRESENCE_URL = "wss://presence.moqqing.com/ws";
       const ANNOUNCED_URL = "https://relay.moqqing.com/announced/movie";
       const DEFAULT_ROOM = "night";
       const ROOM_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+      const VOLUME_KEY = "moqqing:volume";
 
-      const playerUi = document.getElementById("player-ui");
-      const player = document.getElementById("player");
+      const playerEl = document.getElementById("player");
+      const video = document.getElementById("video");
+      const roomSwitcher = document.getElementById("room-switcher");
+      const statsHud = document.getElementById("stats-hud");
+      const statsGrid = document.getElementById("stats-grid");
+      const controlsBar = document.getElementById("controls-bar");
+
+      const playBtn = document.getElementById("play-btn");
+      const iconPlay = document.getElementById("icon-play");
+      const iconPause = document.getElementById("icon-pause");
+
+      const muteBtn = document.getElementById("mute-btn");
+      const iconVolOn = document.getElementById("icon-vol-on");
+      const iconVolOff = document.getElementById("icon-vol-off");
+      const volumeSlider = document.getElementById("volume-slider");
+
+      const liveBtn = document.getElementById("live-btn");
+      const liveText = document.getElementById("live-text");
+      const hdrBadge = document.getElementById("hdr-badge");
+      const viewerCountEl = document.getElementById("viewer-count");
+      const viewerCountNum = document.getElementById("viewer-count-num");
+
+      const statsBtn = document.getElementById("stats-btn");
+      const qualityBtn = document.getElementById("quality-btn");
+      const qualityBtnLabel = document.getElementById("quality-btn-label");
+      const qualityMenu = document.getElementById("quality-menu");
+      const qualityList = document.getElementById("quality-list");
+      const pipBtn = document.getElementById("pip-btn");
+      const fsBtn = document.getElementById("fs-btn");
+      const iconFsEnter = document.getElementById("icon-fs-enter");
+      const iconFsExit = document.getElementById("icon-fs-exit");
+
       const unmuteBtn = document.getElementById("unmute-btn");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
@@ -214,6 +807,15 @@
         }
       }
 
+      function offlineDetail(roomName) {
+        const frag = document.createDocumentFragment();
+        frag.append("Waiting for a host to go live in room ");
+        const code = document.createElement("code");
+        code.textContent = roomName;
+        frag.append(code, ". Playback starts automatically.");
+        return frag;
+      }
+
       function resolveRoom() {
         const raw = new URLSearchParams(window.location.search).get("room");
         if (raw === null || raw.trim() === "") {
@@ -229,8 +831,6 @@
       const resolved = resolveRoom();
       if (!resolved.ok) {
         document.title = "Invalid room · moqqing";
-        player.removeAttribute("url");
-        player.removeAttribute("name");
         setStatus(
           true,
           "Invalid room name",
@@ -241,658 +841,409 @@
 
       let room = resolved.room;
       let broadcastName = `${room}.hang`;
-
       if (room !== DEFAULT_ROOM) {
         document.title = `${room} · moqqing`;
       }
 
-      player.setAttribute("url", RELAY_URL);
-      player.setAttribute("name", broadcastName);
-
-      // Probe whether unmuted AudioContext autoplay is permitted.
-      // If blocked, start muted so video renders immediately without triggering
-      // an audio-stalled buffering state, then keep unmute retryable until
-      // the real player AudioContext is actually running.
-      let waitingForGestureToUnmute = false;
+      // Restore persisted volume cleanly
+      let lastNonZeroVolume = 1;
       try {
-        const probe = new AudioContext();
-        if (probe.state === "suspended") {
-          waitingForGestureToUnmute = true;
-          player.setAttribute("muted", "");
+        const saved = Number(localStorage.getItem(VOLUME_KEY));
+        if (Number.isFinite(saved) && saved >= 0 && saved <= 1) {
+          video.volume = saved;
+          if (saved > 0) lastNonZeroVolume = saved;
         }
-        probe.close().catch(() => {});
       } catch {
-        // Fallback: leave default unmuted behavior
+        // Ignore storage restrictions
       }
 
-      function hexToBytes(input) {
-        if (input instanceof Uint8Array) return input;
-        if (typeof input !== "string" || input.length < 2 || input.length % 2 !== 0) return null;
-        const out = new Uint8Array(input.length / 2);
-        for (let i = 0; i < out.length; i++) {
-          const byte = Number.parseInt(input.slice(i * 2, i * 2 + 2), 16);
-          if (Number.isNaN(byte)) return null;
-          out[i] = byte;
-        }
-        return out;
+      function syncVolumeUI() {
+        const effective = video.muted ? 0 : Math.round(video.volume * 100);
+        volumeSlider.value = String(effective);
+        volumeSlider.style.setProperty("--attr-min", volumeSlider.min || "0");
+        volumeSlider.style.setProperty("--attr-max", volumeSlider.max || "100");
+        volumeSlider.style.setProperty("--control-value", String(effective));
+        volumeSlider.setAttribute("aria-valuetext", `${effective}%`);
+
+        const isMuted = video.muted || video.volume === 0;
+        iconVolOn.toggleAttribute("hidden", isMuted);
+        iconVolOff.toggleAttribute("hidden", !isMuted);
+        muteBtn.setAttribute("aria-label", isMuted ? "Unmute" : "Mute");
       }
 
-      // Parse coded dimensions from an av1C record's embedded AV1 Sequence Header OBU (AV1 spec §5.5.1).
-      function parseAv1Dimensions(description) {
-        const bytes = hexToBytes(description);
-        if (!bytes || bytes.length < 6 || bytes[0] !== 0x81) return null;
-
-        let pos = 4;
-        while (pos < bytes.length) {
-          const hdr = bytes[pos++];
-          if (hdr & 0x80) return null; // forbidden bit
-          const obuType = (hdr >> 3) & 0x0f;
-          const hasExtension = (hdr >> 2) & 1;
-          const hasSize = (hdr >> 1) & 1;
-          if (hasExtension) pos++;
-
-          let obuSize = bytes.length - pos;
-          if (hasSize) {
-            obuSize = 0;
-            for (let i = 0; i < 8 && pos < bytes.length; i++) {
-              const b = bytes[pos++];
-              obuSize |= (b & 0x7f) << (i * 7);
-              if (!(b & 0x80)) break;
-            }
-          }
-
-          if (obuType === 1 && pos + obuSize <= bytes.length) {
-            const payload = bytes.subarray(pos, pos + obuSize);
-            let bitPos = 0;
-            const totalBits = payload.length * 8;
-            const readBits = (n) => {
-              if (bitPos + n > totalBits) throw new RangeError("truncated");
-              let v = 0;
-              for (let i = 0; i < n; i++) {
-                const byteIdx = bitPos >> 3;
-                const bitIdx = 7 - (bitPos & 7);
-                v = v * 2 + ((payload[byteIdx] >> bitIdx) & 1);
-                bitPos++;
-              }
-              return v;
-            };
-            const skipUvlc = () => {
-              let leadingZeros = 0;
-              while (readBits(1) === 0) {
-                leadingZeros++;
-                if (leadingZeros >= 32) return;
-              }
-              if (leadingZeros > 0) readBits(leadingZeros);
-            };
-
-            try {
-              readBits(3); // seq_profile
-              readBits(1); // still_picture
-              const reducedStillPicture = readBits(1);
-              if (reducedStillPicture) {
-                readBits(5); // seq_level_idx[0]
-              } else {
-                const timingInfoPresent = readBits(1);
-                let decoderModelInfoPresent = 0;
-                let bufferDelayLen = 0;
-                if (timingInfoPresent) {
-                  readBits(32); // num_units_in_display_tick
-                  readBits(32); // time_scale
-                  if (readBits(1)) skipUvlc(); // equal_picture_interval
-                  decoderModelInfoPresent = readBits(1);
-                  if (decoderModelInfoPresent) {
-                    bufferDelayLen = readBits(5) + 1;
-                    readBits(32); // num_units_in_decoding_tick
-                    readBits(5); // buffer_removal_time_length_minus_1
-                    readBits(5); // frame_presentation_time_length_minus_1
-                  }
-                }
-                const initialDisplayDelayPresent = readBits(1);
-                const operatingPointsCnt = readBits(5) + 1;
-                for (let i = 0; i < operatingPointsCnt; i++) {
-                  readBits(12); // operating_point_idc
-                  const seqLevelIdx = readBits(5);
-                  if (seqLevelIdx > 7) readBits(1); // seq_tier
-                  if (decoderModelInfoPresent && readBits(1)) {
-                    readBits(bufferDelayLen); // decoder_buffer_delay
-                    readBits(bufferDelayLen); // encoder_buffer_delay
-                    readBits(1); // low_delay_mode_flag
-                  }
-                  if (initialDisplayDelayPresent && readBits(1)) {
-                    readBits(4); // initial_display_delay_minus_1
-                  }
-                }
-              }
-              const widthBits = readBits(4) + 1;
-              const heightBits = readBits(4) + 1;
-              const width = readBits(widthBits) + 1;
-              const height = readBits(heightBits) + 1;
-              if (width > 0 && height > 0) return { width, height };
-            } catch {
-              return null;
-            }
-          }
-          pos += obuSize;
-        }
-        return null;
+      function syncPlayUI() {
+        const playing = !video.paused && !video.ended;
+        iconPlay.toggleAttribute("hidden", playing);
+        iconPause.toggleAttribute("hidden", !playing);
+        playBtn.setAttribute("aria-label", playing ? "Pause" : "Play");
       }
 
-      function formatBitrateLabel(bps) {
-        if (!Number.isFinite(bps) || bps <= 0) return null;
-        if (bps >= 1_000_000) {
-          const rounded = Math.round((bps / 1_000_000) * 10) / 10;
-          return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} Mbps`;
-        }
-        return `${Math.round(bps / 1000)} kbps`;
+      function syncFullscreenUI() {
+        const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+        iconFsEnter.toggleAttribute("hidden", isFs);
+        iconFsExit.toggleAttribute("hidden", !isFs);
+        fsBtn.setAttribute("aria-label", isFs ? "Exit fullscreen" : "Enter fullscreen");
       }
 
-      function getRenditionMeta(name, config) {
-        let width = config?.codedWidth;
-        let height = config?.codedHeight;
-        if ((!width || !height) && config?.codec?.startsWith("av01") && config?.description) {
-          const parsed = parseAv1Dimensions(config.description);
-          if (parsed) {
-            width = parsed.width;
-            height = parsed.height;
-          }
-        }
-        const bitrate = config?.bitrate;
-        const bitrateLabel = formatBitrateLabel(bitrate);
-        const shortLabel = height ? `${height}p` : name;
-        const title = height
-          ? bitrateLabel
-            ? `${height}p · ${bitrateLabel}`
-            : `${height}p`
-          : bitrateLabel
-            ? `${name} · ${bitrateLabel}`
-            : name;
-
-        const subParts = [];
-        if (width && height) subParts.push(`${width}×${height}`);
-        if (config?.framerate) subParts.push(`${Math.round(config.framerate)}fps`);
-        if (config?.codec) subParts.push(config.codec);
-        const subtitle = subParts.join(" · ");
-        const area = width && height ? width * height : 0;
-
-        return { name, width, height, area, bitrate: bitrate ?? 0, shortLabel, title, subtitle };
-      }
-
-      let qualityObserver = null;
-
-      function observeQualityRoot() {
-        const root = playerUi.shadowRoot;
-        if (!root || !qualityObserver) return;
-        qualityObserver.observe(root, { childList: true, subtree: true });
-      }
-
-      function enhanceQualityMenu() {
-        const root = playerUi.shadowRoot;
-        if (!root) return;
-        const list = root.querySelector(".q-list");
-        if (!list) return;
-
-        const catalog = player.video?.source?.out?.catalog?.peek?.();
-        const renditions = catalog?.renditions;
-        if (!renditions) return;
-
-        // Match @moq/watch/ui's exact initial render order: Auto row + catalog entries sorted by coded area.
-        const rawEntries = Object.entries(renditions);
-        rawEntries.sort((a, b) => {
-          const sa = (a[1].codedWidth ?? 0) * (a[1].codedHeight ?? 0);
-          const sb = (b[1].codedWidth ?? 0) * (b[1].codedHeight ?? 0);
-          return sb - sa;
-        });
-
-        const rows = Array.from(list.querySelectorAll(":scope > .q-row"));
-        if (rows.length !== rawEntries.length + 1) return;
-
-        const activeTrack = player.video?.source?.out?.track?.peek?.();
-        const manualTrack = player.controls?.video?.target?.peek?.()?.name;
-        const metaByName = new Map(rawEntries.map(([name, cfg]) => [name, getRenditionMeta(name, cfg)]));
-
-        // Disconnect observer across our own DOM edits so we never re-trigger ourselves.
-        qualityObserver?.disconnect();
+      // Chrome visibility auto-hide
+      let chromeTimer = null;
+      function isQualityOpen() {
         try {
-          // Update "Auto" row subtitle to show friendly resolution instead of raw track ID.
-          const autoSubEl = rows[0].querySelector(".q-row-sub");
-          if (autoSubEl && activeTrack && !manualTrack) {
-            const activeMeta = metaByName.get(activeTrack);
-            const nextAutoSub = activeMeta ? `auto · currently ${activeMeta.shortLabel}` : null;
-            if (nextAutoSub && autoSubEl.textContent !== nextAutoSub) {
-              autoSubEl.textContent = nextAutoSub;
-            }
-          }
-
-          const renditionRows = [];
-          for (let i = 0; i < rawEntries.length; i++) {
-            const row = rows[i + 1];
-            const trackName = row.dataset.moqqingTrack || rawEntries[i][0];
-            if (row.dataset.moqqingTrack !== trackName) {
-              row.dataset.moqqingTrack = trackName;
-            }
-            const meta = metaByName.get(trackName);
-            if (!meta) continue;
-
-            const titleEl = row.querySelector(".q-row-title");
-            if (titleEl) {
-              const badge = titleEl.querySelector(".q-row-playing");
-              const firstText = titleEl.firstChild?.nodeType === Node.TEXT_NODE ? titleEl.firstChild.nodeValue : null;
-              if (firstText !== meta.title) {
-                titleEl.textContent = meta.title;
-                if (badge) titleEl.appendChild(badge);
-              }
-            }
-            const subEl = row.querySelector(".q-row-sub");
-            if (subEl && meta.subtitle && subEl.textContent !== meta.subtitle) {
-              subEl.textContent = meta.subtitle;
-            }
-            renditionRows.push({ row, meta });
-          }
-
-          // Re-sort highest resolution/bitrate first while preserving button click listeners.
-          renditionRows.sort((a, b) => (b.meta.area - a.meta.area) || (b.meta.bitrate - a.meta.bitrate));
-          const needsReorder = renditionRows.some((item, idx) => rows[idx + 1] !== item.row);
-          if (needsReorder) {
-            for (const { row } of renditionRows) {
-              list.appendChild(row);
-            }
-          }
-        } finally {
-          observeQualityRoot();
+          return qualityMenu.matches(":popover-open");
+        } catch {
+          return qualityMenu.classList.contains(":popover-open");
         }
       }
 
-      let currentViewerCount = 0;
-
-      function ensureViewerCounter() {
-        const root = playerUi.shadowRoot;
-        if (!root) return null;
-        let el = root.getElementById("moqqing-viewers");
-        if (!el) {
-          const leftGroup = root.querySelector(".controls > .controls-group");
-          if (!leftGroup) return null;
-          el = document.createElement("span");
-          el.id = "moqqing-viewers";
-          el.className = "moqqing-viewers";
-          el.setAttribute("role", "status");
-          el.setAttribute("aria-live", "polite");
-          el.hidden = true;
-
-          const svgNS = "http://www.w3.org/2000/svg";
-          const svg = document.createElementNS(svgNS, "svg");
-          svg.setAttribute("viewBox", "0 0 20 20");
-          svg.setAttribute("width", "16");
-          svg.setAttribute("height", "16");
-          svg.setAttribute("aria-hidden", "true");
-          svg.classList.add("moqqing-viewers-icon");
-          const path = document.createElementNS(svgNS, "path");
-          path.setAttribute("fill", "currentColor");
-          path.setAttribute("fill-rule", "evenodd");
-          path.setAttribute("clip-rule", "evenodd");
-          path.setAttribute(
-            "d",
-            "M10 9a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 8a6 6 0 1 1 12 0v.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V17Z"
-          );
-          svg.appendChild(path);
-
-          const num = document.createElement("span");
-          num.className = "moqqing-viewers-num";
-          el.append(svg, num);
-
-          qualityObserver?.disconnect();
-          try {
-            const liveBadge = leftGroup.querySelector(".badge");
-            if (liveBadge && liveBadge.nextSibling) {
-              leftGroup.insertBefore(el, liveBadge.nextSibling);
-            } else {
-              leftGroup.appendChild(el);
-            }
-          } finally {
-            observeQualityRoot();
+      function showChrome() {
+        playerEl.classList.add("player--chrome");
+        if (chromeTimer) window.clearTimeout(chromeTimer);
+        chromeTimer = window.setTimeout(() => {
+          const canHide = !video.paused && !isQualityOpen() && !controlsBar.matches(":hover") && !roomSwitcher.matches(":hover");
+          if (canHide) {
+            playerEl.classList.remove("player--chrome");
           }
+        }, 2500);
+      }
+
+      playerEl.addEventListener("pointermove", showChrome);
+      playerEl.addEventListener("pointerdown", showChrome);
+      playerEl.addEventListener("pointerleave", () => {
+        if (!video.paused && !isQualityOpen()) {
+          playerEl.classList.remove("player--chrome");
         }
-        return el;
-      }
+      });
+      qualityMenu.addEventListener("toggle", () => {
+        showChrome();
+        qualityBtn.setAttribute("aria-expanded", String(isQualityOpen()));
+      });
 
-      function renderViewerCount(count = currentViewerCount) {
-        currentViewerCount = typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
-        const el = ensureViewerCounter();
-        if (!el) return;
-        qualityObserver?.disconnect();
-        try {
-          if (currentViewerCount > 0) {
-            const num = el.querySelector(".moqqing-viewers-num");
-            const text = String(currentViewerCount);
-            const label = `${currentViewerCount} ${currentViewerCount === 1 ? "viewer" : "viewers"}`;
-            if (num && num.textContent !== text) {
-              num.textContent = text;
-            }
-            if (el.title !== label) {
-              el.title = label;
-              el.setAttribute("aria-label", label);
-            }
-            if (el.hidden) el.hidden = false;
-          } else if (!el.hidden) {
-            el.hidden = true;
-          }
-        } finally {
-          observeQualityRoot();
-        }
-      }
+      // Instantiate native MSE MoQ player
+      const player = new MoqMsePlayer(video, {
+        relayUrl: RELAY_URL,
+        broadcastName,
+        targetLatencySec: 1.0,
+      });
 
-      let currentLiveRooms = [];
-      let switchRoom = () => {};
+      // Expose cleanly for live debugging
+      window.__moqPlayer = player;
 
-      function ensureRoomSwitcher() {
-        const root = playerUi.shadowRoot;
-        if (!root) return null;
-        let nav = root.getElementById("moqqing-rooms");
-        if (!nav) {
-          const container = root.querySelector(".player");
-          if (!container) return null;
-          nav = document.createElement("nav");
-          nav.id = "moqqing-rooms";
-          nav.className = "moqqing-rooms";
-          nav.setAttribute("aria-label", "Live rooms");
-          nav.hidden = true;
-
-          qualityObserver?.disconnect();
-          try {
-            container.appendChild(nav);
-          } finally {
-            observeQualityRoot();
-          }
-        }
-        return nav;
-      }
-
-      function renderRoomSwitcher(liveRooms = currentLiveRooms) {
-        currentLiveRooms = liveRooms;
-        const nav = ensureRoomSwitcher();
-        if (!nav) return;
-
-        // Show switcher whenever at least one room is live (auto-hides with player chrome).
-        const key = `${room}|${liveRooms.join(",")}`;
-        if (nav.dataset.renderKey === key) return;
-
-        qualityObserver?.disconnect();
-        try {
-          nav.dataset.renderKey = key;
-          if (liveRooms.length === 0) {
-            nav.hidden = true;
-            nav.replaceChildren();
-            return;
-          }
-          nav.replaceChildren(
-            ...liveRooms.map((name) => {
-              const btn = document.createElement("button");
-              btn.type = "button";
-              btn.className = "moqqing-room-chip";
-              btn.setAttribute("aria-pressed", String(name === room));
-
-              const dot = document.createElement("span");
-              dot.className = "moqqing-room-dot";
-              dot.setAttribute("aria-hidden", "true");
-              btn.append(dot, document.createTextNode(name));
-
-              btn.addEventListener("click", (ev) => {
-                ev.stopPropagation();
-                switchRoom(name, true);
-              });
-              return btn;
-            })
-          );
-          nav.hidden = false;
-        } finally {
-          observeQualityRoot();
-        }
-      }
-
-      function attachQualityObserver() {
-        const root = playerUi.shadowRoot;
-        if (!root || qualityObserver) return;
-        qualityObserver = new MutationObserver(() => {
-          enhanceQualityMenu();
-          renderViewerCount();
-          renderRoomSwitcher();
-        });
-        observeQualityRoot();
-        enhanceQualityMenu();
-        renderViewerCount();
-        renderRoomSwitcher();
-      }
-
-      function stripPlayerBlur() {
-        const root = playerUi.shadowRoot;
-        if (!root || root.getElementById("moqqing-no-blur")) return;
-        const style = document.createElement("style");
-        style.id = "moqqing-no-blur";
-        style.textContent = `
-          :host {
-            width: 100%;
-            height: 100%;
-          }
-          .player {
-            width: 100% !important;
-            height: 100% !important;
-            border-radius: 0 !important;
-          }
-          .player ::slotted(moq-watch) {
-            width: 100% !important;
-            height: 100% !important;
-          }
-          .buffering {
-            backdrop-filter: none !important;
-            -webkit-backdrop-filter: none !important;
-            background-color: transparent !important;
-          }
-          .moqqing-viewers {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.3rem;
-            height: 2.25rem;
-            padding: 0 0.4rem;
-            font-size: 0.8125rem;
-            font-weight: 600;
-            font-variant-numeric: tabular-nums;
-            color: rgba(255, 255, 255, 0.9);
-            user-select: none;
-          }
-          .moqqing-viewers[hidden] {
-            display: none;
-          }
-          .moqqing-viewers-icon {
-            color: #f87171;
-            flex-shrink: 0;
-          }
-          .moqqing-rooms {
-            position: absolute;
-            top: 0.75rem;
-            left: 0.75rem;
-            z-index: 3;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 0.4rem;
-            opacity: 0;
-            pointer-events: none;
-            transition: opacity 200ms ease;
-          }
-          .moqqing-rooms[hidden] {
-            display: none;
-          }
-          .player--chrome .moqqing-rooms,
-          .moqqing-rooms:focus-within {
-            opacity: 1;
-            pointer-events: auto;
-          }
-          .moqqing-room-chip {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.4rem;
-            height: 2rem;
-            padding: 0 0.7rem;
-            border-radius: 999px;
-            border: 1px solid rgba(255, 255, 255, 0.16);
-            background: rgba(10, 14, 24, 0.76);
-            backdrop-filter: blur(8px);
-            color: rgba(255, 255, 255, 0.75);
-            font: 600 0.78rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            cursor: pointer;
-            transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-          }
-          .moqqing-room-chip:hover {
-            color: #fff;
-            border-color: rgba(255, 255, 255, 0.35);
-            background: rgba(15, 23, 42, 0.9);
-          }
-          .moqqing-room-chip[aria-pressed="true"] {
-            color: #fff;
-            border-color: rgba(56, 189, 248, 0.65);
-            background: rgba(15, 23, 42, 0.92);
-          }
-          .moqqing-room-dot {
-            width: 0.45rem;
-            height: 0.45rem;
-            border-radius: 50%;
-            background: #ef4444;
-            flex-shrink: 0;
-          }
-        `;
-        root.appendChild(style);
-      }
-
-      function finishAudioUnlock() {
-        waitingForGestureToUnmute = false;
-        unmuteBtn.hidden = true;
-        window.removeEventListener("click", unlockAudio, true);
-        window.removeEventListener("pointerup", unlockAudio, true);
-      }
-
-      async function unlockAudio() {
-        if (!waitingForGestureToUnmute) return;
-        player.muted = false;
-        const ctx = player.audio?.out?.context?.peek?.();
-        if (!ctx) {
-          // AudioContext may initialize right after unmuting; keep retryable until running
-          window.setTimeout(() => {
-            const lateCtx = player.audio?.out?.context?.peek?.();
-            if (lateCtx && lateCtx.state === "running") {
-              finishAudioUnlock();
-            } else {
-              updateFromPlayer();
-            }
-          }, 250);
+      function renderQualityMenu(state) {
+        const renditions = state.renditions || [];
+        if (renditions.length === 0) {
+          qualityBtn.hidden = true;
+          qualityList.replaceChildren();
           return;
         }
-        try {
-          if (ctx.state === "suspended") {
-            await ctx.resume();
+        qualityBtn.hidden = false;
+
+        const manual = state.manualRendition;
+        const active = state.activeRendition;
+        qualityBtnLabel.textContent = manual
+          ? active?.shortLabel || manual
+          : active
+            ? `Auto (${active.shortLabel})`
+            : "Auto";
+
+        const items = [];
+
+        const makeRow = (titleText, subText, checked, onPick) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "quality-row";
+          btn.setAttribute("role", "menuitemradio");
+          btn.setAttribute("aria-checked", String(checked));
+
+          const title = document.createElement("span");
+          title.className = "quality-row-title";
+          title.append(document.createTextNode(titleText));
+          if (checked) {
+            const check = document.createElement("span");
+            check.className = "quality-row-check";
+            check.textContent = "Active";
+            title.appendChild(check);
           }
-          if (ctx.state === "running") {
-            finishAudioUnlock();
+
+          btn.appendChild(title);
+          if (subText) {
+            const sub = document.createElement("span");
+            sub.className = "quality-row-sub";
+            sub.textContent = subText;
+            btn.appendChild(sub);
           }
-        } catch {
-          // Keep button visible and listeners attached for retry
-        }
-        updateFromPlayer();
-      }
+          btn.addEventListener("click", () => {
+            onPick();
+            try {
+              qualityMenu.hidePopover?.();
+            } catch {
+              // Ignore
+            }
+            qualityBtn.focus();
+          });
+          return btn;
+        };
 
-      if (waitingForGestureToUnmute) {
-        window.addEventListener("click", unlockAudio, true);
-        window.addEventListener("pointerup", unlockAudio, true);
-        unmuteBtn.addEventListener("click", unlockAudio);
-      }
+        items.push(
+          makeRow(
+            "Auto",
+            active ? `auto · currently ${active.shortLabel}` : "best available",
+            !manual,
+            () => player.setManualRendition(null)
+          )
+        );
 
-      function offlineDetail(roomName) {
-        const frag = document.createDocumentFragment();
-        frag.append("Waiting for a host to go live in room ");
-        const code = document.createElement("code");
-        code.textContent = roomName;
-        frag.append(code, ". Playback starts automatically.");
-        return frag;
-      }
-
-      function updateFromPlayer() {
-        const broadcastStatus = player.broadcast?.out?.status?.peek?.();
-        const activeConn = player.out?.connection?.peek?.() ?? player.connection;
-        const connErr = activeConn?.error?.peek?.();
-        const broadcastErr = player.broadcast?.out?.error?.peek?.();
-        const videoErr = player.video?.out?.error?.peek?.();
-        const audioErr = player.audio?.out?.error?.peek?.();
-        const audioCtx = player.audio?.out?.context?.peek?.();
-
-        if (waitingForGestureToUnmute && audioCtx?.state === "running" && !player.muted) {
-          finishAudioUnlock();
+        for (const meta of renditions) {
+          items.push(
+            makeRow(
+              meta.title,
+              meta.subtitle,
+              manual === meta.name,
+              () => player.setManualRendition(meta.name)
+            )
+          );
         }
 
-        // Priority 1: Connection, broadcast, or fatal decode errors (never masked by loading/offline)
-        if (broadcastStatus === "unsupported") {
+        qualityList.replaceChildren(...items);
+      }
+
+      function renderPlayerState(state) {
+        renderQualityMenu(state);
+
+        const isLive = state.status === "live";
+        liveBtn.hidden = !isLive;
+        hdrBadge.hidden = !(isLive && state.isHdr);
+        if (isLive && state.isHdr) {
+          hdrBadge.textContent = state.colorLabel.includes("HLG") ? "HLG" : "HDR";
+        }
+
+        if (state.status === "unsupported") {
           unmuteBtn.hidden = true;
-          setStatus(true, "Unsupported stream format", "Try Chrome, Edge, Brave, or Safari.");
-        } else if (connErr || broadcastErr || broadcastStatus === "error") {
+          setStatus(true, "Unsupported stream format", state.error?.message || "Try Chrome, Edge, Brave, or Safari.");
+        } else if (state.status === "error") {
           unmuteBtn.hidden = true;
-          const msg = (broadcastErr || connErr)?.message || "Could not reach relay.moqqing.com.";
-          setStatus(true, "Connection error", msg);
-        } else if (videoErr) {
-          unmuteBtn.hidden = true;
-          setStatus(true, "Video decode error", videoErr.message || "Try Chrome, Edge, Brave, or Safari.");
-        } else if (audioErr) {
-          unmuteBtn.hidden = true;
-          setStatus(true, "Audio decode error", audioErr.message || "Unable to decode audio track.");
-        } else if (broadcastStatus === "offline") {
+          setStatus(true, "Playback error", state.error?.message || "Could not reach relay.moqqing.com.");
+        } else if (state.status === "offline") {
           unmuteBtn.hidden = true;
           setStatus(true, "No host is live right now", offlineDetail(room));
-        } else if (broadcastStatus === "live") {
+        } else if (state.status === "live") {
           setStatus(false, "", "");
-          const audioStillBlocked = waitingForGestureToUnmute && (player.muted || audioCtx?.state === "suspended");
-          unmuteBtn.hidden = !audioStillBlocked;
+          unmuteBtn.hidden = !(state.autoplayMuted && video.muted);
         } else {
           unmuteBtn.hidden = true;
           setStatus(false, "", "");
         }
       }
 
-      function watchSignal(sig) {
-        if (sig && typeof sig.subscribe === "function") {
-          sig.subscribe(() => updateFromPlayer());
-          return true;
-        }
-        return false;
+      player.addEventListener("statechange", (ev) => {
+        renderPlayerState(ev.detail);
+      });
+
+      // Unmute flow when browser blocked unmuted autoplay
+      function tryUnmuteFromGesture() {
+        if (!player.state.autoplayMuted || !video.muted) return;
+        video.muted = false;
+        if (video.volume === 0) video.volume = lastNonZeroVolume || 1;
+        unmuteBtn.hidden = true;
+        player.state.autoplayMuted = false;
+        syncVolumeUI();
       }
 
-      customElements.whenDefined("moq-watch-ui").then(() => {
-        stripPlayerBlur();
-        attachQualityObserver();
-        queueMicrotask(() => {
-          stripPlayerBlur();
-          attachQualityObserver();
+      unmuteBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        tryUnmuteFromGesture();
+      });
+
+      // Video click / double-click
+      video.addEventListener("click", () => {
+        if (player.state.autoplayMuted && video.muted) {
+          tryUnmuteFromGesture();
+          return;
+        }
+        togglePlayPause();
+      });
+
+      video.addEventListener("dblclick", () => {
+        toggleFullscreen();
+      });
+
+      function togglePlayPause() {
+        if (video.paused) {
+          player.jumpToLive();
+        } else {
+          video.pause();
+        }
+        showChrome();
+      }
+
+      function toggleMute() {
+        if (video.muted || video.volume === 0) {
+          video.muted = false;
+          video.volume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 1;
+          unmuteBtn.hidden = true;
+          player.state.autoplayMuted = false;
+        } else {
+          lastNonZeroVolume = video.volume;
+          video.muted = true;
+        }
+        syncVolumeUI();
+      }
+
+      function toggleFullscreen() {
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+        if (fsEl) {
+          (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+        } else {
+          const req = playerEl.requestFullscreen || playerEl.webkitRequestFullscreen || video.webkitEnterFullscreen;
+          req?.call(req === video.webkitEnterFullscreen ? video : playerEl)?.catch?.(() => {});
+        }
+      }
+
+      playBtn.addEventListener("click", togglePlayPause);
+      muteBtn.addEventListener("click", toggleMute);
+      liveBtn.addEventListener("click", () => player.jumpToLive());
+      fsBtn.addEventListener("click", toggleFullscreen);
+
+      volumeSlider.addEventListener("input", () => {
+        const val = Number(volumeSlider.value) / 100;
+        video.volume = val;
+        video.muted = val === 0;
+        if (val > 0) {
+          lastNonZeroVolume = val;
+          unmuteBtn.hidden = true;
+          player.state.autoplayMuted = false;
+        }
+        try {
+          localStorage.setItem(VOLUME_KEY, String(val));
+        } catch {
+          // Ignore
+        }
+        syncVolumeUI();
+      });
+
+      // Picture-in-Picture
+      if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function") {
+        pipBtn.hidden = false;
+        pipBtn.addEventListener("click", async () => {
+          try {
+            if (document.pictureInPictureElement) {
+              await document.exitPictureInPicture();
+            } else {
+              await video.requestPictureInPicture();
+            }
+          } catch {
+            // Ignore PiP rejection
+          }
         });
-      });
+      }
 
-      customElements.whenDefined("moq-watch").then(() => {
-        if (!waitingForGestureToUnmute) {
-          player.muted = false;
+      // Stats HUD
+      let statsVisible = false;
+      function updateStatsHud() {
+        const s = player.getStats();
+        if (s.latencySec !== null && !liveBtn.hidden) {
+          const behind = s.latencySec > 2.5 || video.paused;
+          liveBtn.classList.toggle("live-btn--behind", behind);
+          liveText.textContent = behind ? `LIVE (-${s.latencySec.toFixed(1)}s)` : "LIVE";
         }
-        updateFromPlayer();
+        if (!statsVisible) return;
 
-        const subscribed = [
-          watchSignal(player.broadcast?.out?.status),
-          watchSignal(player.broadcast?.out?.error),
-          watchSignal(player.video?.out?.error),
-          watchSignal(player.audio?.out?.error),
-          watchSignal(player.audio?.out?.context),
-          watchSignal(player.out?.connection),
-          watchSignal(player.connection?.error),
+        const r = s.rendition;
+        const rows = [
+          ["Transport", s.transport],
+          ["Video", r ? `${s.videoWidth}×${s.videoHeight} · ${r.codec}` : "—"],
+          ["Color", s.colorLabel],
+          ["Bitrate", formatBitrateLabel(r?.bitrate) || "—"],
+          ["Audio", s.audioConfig ? `${s.audioConfig.codec} · ${s.audioConfig.sampleRate / 1000}kHz` : "—"],
+          ["Buffer", `V ${s.videoBufSec !== null ? `${s.videoBufSec.toFixed(2)}s` : "—"} / A ${s.audioBufSec !== null ? `${s.audioBufSec.toFixed(2)}s` : "—"}`],
+          ["Live lag", s.latencySec !== null ? `${s.latencySec.toFixed(2)}s (${s.playbackRate.toFixed(2)}x)` : "—"],
+          ["Dropped", `${s.droppedFrames} / ${s.totalFrames}`],
         ];
-        player.video?.source?.out?.catalog?.subscribe?.(() => enhanceQualityMenu());
-        player.video?.source?.out?.track?.subscribe?.(() => enhanceQualityMenu());
-        if (!subscribed.every(Boolean)) {
-          window.setInterval(updateFromPlayer, 750);
+        const frag = document.createDocumentFragment();
+        for (const [label, val] of rows) {
+          const dt = document.createElement("dt");
+          dt.textContent = label;
+          const dd = document.createElement("dd");
+          dd.textContent = val;
+          frag.append(dt, dd);
+        }
+        statsGrid.replaceChildren(frag);
+      }
+
+      statsBtn.addEventListener("click", () => {
+        statsVisible = !statsVisible;
+        statsHud.hidden = !statsVisible;
+        statsBtn.setAttribute("aria-pressed", String(statsVisible));
+        updateStatsHud();
+      });
+
+      window.setInterval(updateStatsHud, 500);
+
+      // Keyboard shortcuts (ignore when typing or inside range slider)
+      window.addEventListener("keydown", (ev) => {
+        if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        const tag = ev.target?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        switch (ev.key.toLowerCase()) {
+          case " ":
+          case "k":
+            if (tag === "BUTTON") return;
+            ev.preventDefault();
+            togglePlayPause();
+            break;
+          case "m":
+            ev.preventDefault();
+            toggleMute();
+            break;
+          case "f":
+            ev.preventDefault();
+            toggleFullscreen();
+            break;
+          case "p":
+            if (!pipBtn.hidden) {
+              ev.preventDefault();
+              pipBtn.click();
+            }
+            break;
+          case "i":
+            ev.preventDefault();
+            statsBtn.click();
+            break;
+          case "arrowup":
+            ev.preventDefault();
+            video.muted = false;
+            video.volume = Math.min(1, Math.round((video.volume + 0.05) * 20) / 20);
+            lastNonZeroVolume = video.volume;
+            syncVolumeUI();
+            break;
+          case "arrowdown":
+            ev.preventDefault();
+            video.volume = Math.max(0, Math.round((video.volume - 0.05) * 20) / 20);
+            if (video.volume === 0) video.muted = true;
+            syncVolumeUI();
+            break;
         }
       });
 
-      // Live per-room viewer count via Cloudflare Durable Object WebSocket.
-      // Fails silently (badge stays hidden) if presence endpoint is offline.
+      video.addEventListener("play", () => {
+        syncPlayUI();
+        showChrome();
+      });
+      video.addEventListener("pause", () => {
+        syncPlayUI();
+        playerEl.classList.add("player--chrome");
+      });
+      video.addEventListener("volumechange", syncVolumeUI);
+      document.addEventListener("fullscreenchange", syncFullscreenUI);
+      document.addEventListener("webkitfullscreenchange", syncFullscreenUI);
+
+      syncVolumeUI();
+      syncPlayUI();
+      syncFullscreenUI();
+
+      // Start native player
+      player.start();
+
+      // Live per-room viewer count via Cloudflare Durable Object WebSocket
       let reconnectPresenceRoom = () => {};
       (() => {
         let ws = null;
@@ -902,8 +1253,16 @@
         let closing = false;
         let activeSocketId = 0;
 
-        function setCount(n) {
-          renderViewerCount(n);
+        function renderViewerCount(count) {
+          const n = typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+          if (n > 0) {
+            const label = `${n} ${n === 1 ? "viewer" : "viewers"}`;
+            viewerCountNum.textContent = String(n);
+            viewerCountEl.setAttribute("aria-label", label);
+            viewerCountEl.hidden = false;
+          } else {
+            viewerCountEl.hidden = true;
+          }
         }
 
         function clearTimers() {
@@ -944,7 +1303,7 @@
                 try {
                   socket.send("ping");
                 } catch {
-                  // Ignore send errors on closing socket
+                  // Ignore
                 }
               }
             }, 30_000);
@@ -954,7 +1313,7 @@
             if (myId !== activeSocketId || event.data === "pong") return;
             try {
               const data = JSON.parse(event.data);
-              setCount(data?.count);
+              renderViewerCount(data?.count);
             } catch {
               // Ignore malformed frames
             }
@@ -963,21 +1322,19 @@
           socket.addEventListener("close", () => {
             if (myId !== activeSocketId) return;
             clearTimers();
-            setCount(0);
+            renderViewerCount(0);
             if (!closing) {
               reconnectTimer = window.setTimeout(connectPresence, retryMs);
               retryMs = Math.min(retryMs * 2, 30_000);
             }
           });
 
-          socket.addEventListener("error", () => {
-            // Close event handles cleanup and backoff reconnect.
-          });
+          socket.addEventListener("error", () => {});
         }
 
         reconnectPresenceRoom = () => {
           retryMs = 2000;
-          setCount(0);
+          renderViewerCount(0);
           connectPresence();
         };
 
@@ -996,12 +1353,46 @@
         connectPresence();
       })();
 
-      // Dynamically discover all live rooms from moq-relay's /announced/movie endpoint
-      // (never hardcoding stream keys in public code).
+      // Dynamic live room discovery from moq-relay's /announced/movie
       (() => {
         let userPickedRoom = resolved.explicit;
+        let currentLiveRooms = [];
 
-        switchRoom = (nextRoom, manual = false) => {
+        function renderRoomSwitcher(liveRooms = currentLiveRooms) {
+          currentLiveRooms = liveRooms;
+          const key = `${room}|${liveRooms.join(",")}`;
+          if (roomSwitcher.dataset.renderKey === key) return;
+          roomSwitcher.dataset.renderKey = key;
+
+          if (liveRooms.length === 0) {
+            roomSwitcher.hidden = true;
+            roomSwitcher.replaceChildren();
+            return;
+          }
+
+          roomSwitcher.replaceChildren(
+            ...liveRooms.map((name) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "room-chip";
+              btn.setAttribute("aria-pressed", String(name === room));
+
+              const dot = document.createElement("span");
+              dot.className = "room-dot";
+              dot.setAttribute("aria-hidden", "true");
+              btn.append(dot, document.createTextNode(name));
+
+              btn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                switchRoom(name, true);
+              });
+              return btn;
+            })
+          );
+          roomSwitcher.hidden = false;
+        }
+
+        function switchRoom(nextRoom, manual = false) {
           if (!ROOM_PATTERN.test(nextRoom) || nextRoom === room) return;
           if (manual) userPickedRoom = true;
           room = nextRoom;
@@ -1013,11 +1404,10 @@
             else nextUrl.searchParams.set("room", room);
             window.history.replaceState(null, "", nextUrl);
           }
-          player.setAttribute("name", broadcastName);
+          player.setBroadcast(broadcastName);
           reconnectPresenceRoom();
           renderRoomSwitcher(currentLiveRooms);
-          updateFromPlayer();
-        };
+        }
 
         async function refreshLiveRooms() {
           try {
@@ -1033,8 +1423,6 @@
               )
             );
 
-            // If user opened default root (no explicit ?room=) and current room is offline
-            // while a friend's room is live, switch automatically.
             if (!userPickedRoom && liveRooms.length > 0 && !liveRooms.includes(room)) {
               switchRoom(liveRooms[0], false);
             }
