@@ -1007,8 +1007,9 @@
       }
     </script>
     <script type="module">
-      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js";
-      import { AudioBoost } from "./audio-boost.js";
+      // Browsers cache these for hours but always refetch this page: bump v whenever either file changes.
+      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=2";
+      import { AudioBoost } from "./audio-boost.js?v=2";
 
       // Conditional polyfills for browsers lacking native Popover or Invoker Commands support (L11: pinned versions).
       if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
