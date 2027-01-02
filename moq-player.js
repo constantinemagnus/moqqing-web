@@ -45,9 +45,10 @@ import {
 
 // targetSec: how far playback sits behind the newest buffered media.
 // relayMinMs / relayMaxMs: how far back a subscription starts, and how long the jitter buffer waits for a late group.
+// cushionSec: what has to be buffered again after running dry before playback resumes.
 const LATENCY_MODES = {
-  sync: { targetSec: 0.5, relayMinMs: 500, relayMaxMs: 2500 },
-  smooth: { targetSec: 1.0, relayMinMs: 1000, relayMaxMs: 4000 },
+  sync: { targetSec: 0.5, relayMinMs: 500, relayMaxMs: 2500, cushionSec: 0.25 },
+  smooth: { targetSec: 1.0, relayMinMs: 1000, relayMaxMs: 4000, cushionSec: 0.4 },
 };
 // Rides out network freezes of up to about a second, where sync already stalls.
 const DEFAULT_LATENCY_MODE = "smooth";
@@ -58,6 +59,8 @@ const OFFLINE_GRACE_MS = 6_000; // relay reachable, but the broadcast is gone
 const REJOIN_TIMEOUT_MS = 15_000; // broadcast is back, but no playable media arrived
 const STALL_NOTICE_MS = 1500;
 const TRACK_CATCH_UP_SEC = 0.4; // steady streams stay below ~0.25s between the ends of audio and video
+const UNDERRUN_SEC = 0.15; // browsers stop shortly before the very last frame
+const REBUFFER_MAX_MS = 1500; // from the moment there is something to play again
 const REJOIN_GAP_SEC = 0.5; // keeps rejoined media in its own buffered range
 
 const AUDIO_BATCH_SIZE = 3;
@@ -737,13 +740,18 @@ class StallLog {
     this.#video = video;
     this.#probe = probe;
     const end = () => this.#end();
+    // While the player holds playback to rebuffer (rate 0), data coming back doesn't end the stall; moving again does.
+    const endIfMoving = () => {
+      if (video.playbackRate > 0 && video.readyState >= 3 && !video.seeking) this.#end();
+    };
     this.#listeners = {
       waiting: () => this.#begin(),
       seeking: () => {
         this.#lastSeekAt = performance.now();
         this.#findGap();
       },
-      playing: end,
+      playing: endIfMoving,
+      ratechange: endIfMoving,
       pause: end,
       emptied: end,
     };
@@ -797,7 +805,7 @@ class StallLog {
     this.#openedAt = now;
     this.#counted = false;
     this.#findGap();
-    this.#open.kind = this.#open.gapMs !== null ? "gap" : this.#open.bufferAheadSec < 0.15 ? "underrun" : "decode";
+    this.#open.kind = this.#open.gapMs !== null ? "gap" : this.#open.bufferAheadSec < UNDERRUN_SEC ? "underrun" : "decode";
     this.#timer = window.setTimeout(() => this.#countOnce(), STALL_MIN_MS);
   }
 
@@ -892,7 +900,10 @@ export class MoqMsePlayer extends EventTarget {
       // Ignore if unsupported
     }
 
-    this.#onVideoWaiting = () => this.#activeSession?.tickPlayback(true);
+    this.#onVideoWaiting = (ev) => {
+      if (ev.type === "waiting") this.#activeSession?.beginRebuffer();
+      this.#activeSession?.tickPlayback(true);
+    };
     this.#onVideoCanPlay = () => this.#activeSession?.tickPlayback(false);
     this.#onVideoPause = () => this.#activeSession?.onVideoPause();
     this.#onVideoPlay = () => this.#activeSession?.onVideoPlay();
@@ -934,6 +945,10 @@ export class MoqMsePlayer extends EventTarget {
 
   get targetLatencySec() {
     return LATENCY_MODES[this.latencyMode].targetSec;
+  }
+
+  get rebufferCushionSec() {
+    return LATENCY_MODES[this.latencyMode].cushionSec;
   }
 
   // A hidden tab whose video is in a picture-in-picture window is still being watched.
@@ -1310,6 +1325,8 @@ export class BroadcastMseSession {
     this.rejoinStartedAt = 0;
     this.rejoinFloorSec = 0;
     this.edgeProbe = null;
+    this.rebuffering = false;
+    this.refilledAt = 0;
     this.lastAppendAt = 0;
     this.lastSeenTime = -1;
     this.pausedByBrowser = false;
@@ -1374,6 +1391,7 @@ export class BroadcastMseSession {
     this.rejoinStartedAt = performance.now();
     this.baseTimeUs = null;
     this.startedPlayback = false;
+    this.rebuffering = false;
     this.firstFrameAt = 0;
     this.edgeProbe = null;
     this.waitingSince = 0;
@@ -1384,6 +1402,7 @@ export class BroadcastMseSession {
   }
 
   #resetRejoin() {
+    this.rebuffering = false;
     this.rejoinStartedAt = 0;
     this.rejoinFloorSec = 0;
     this.edgeProbe = null;
@@ -1427,9 +1446,57 @@ export class BroadcastMseSession {
     if (this.startedPlayback && this.player.state.reconnecting) this.onState({ reconnecting: false });
   }
 
+  // Ran dry. Hold the frame instead of letting the browser resume on every sliver that arrives, which turns one
+  // late stretch of video into a series of stutters. tickPlayback() ends it.
+  beginRebuffer() {
+    if (!this.startedPlayback || this.rebuffering || this.failed || this.video.paused || this.video.seeking) return;
+    const common = this.getCommonBuffered();
+    if (!common || common.end - this.video.currentTime > UNDERRUN_SEC) return;
+    this.rebuffering = true;
+    this.refilledAt = 0;
+    this.edgeProbe = null;
+    this.video.playbackRate = 0;
+  }
+
+  #tickRebuffer(common) {
+    const now = performance.now();
+    const ct = this.video.currentTime;
+    const ahead = common.end - Math.max(common.start, ct);
+    // Nothing to play yet, so there is nothing to hang on either. The clock for giving up starts with new media.
+    if (ahead <= UNDERRUN_SEC && !this.refilledAt) return;
+    this.refilledAt ||= now;
+    const atLiveEdge = this.#liveEdgeReached(common, now);
+    if (!(ahead >= this.player.rebufferCushionSec && atLiveEdge) && now - this.refilledAt < REBUFFER_MAX_MS) return;
+
+    this.rebuffering = false;
+    this.edgeProbe = null;
+    this.waitingSince = 0;
+    // Once, forward only: skip what came too late, but never replay what was already shown.
+    if (common.end - this.targetLatencySec > ct + 0.05 || common.start > ct) this.seekToLive();
+    else this.video.playbackRate = 1.0;
+  }
+
+  // Both tracks are there and only growing in real time, so the end of the buffer is where live is.
+  #liveEdgeReached(common, now) {
+    const probe = this.edgeProbe;
+    let settled = false;
+    if (!probe || now - probe.at >= 150) {
+      settled = Boolean(probe) && common.end - probe.end < ((now - probe.at) / 1000) * 1.5 + 0.1;
+      this.edgeProbe = { at: now, end: common.end };
+    }
+    return settled && !this.#tracksApart();
+  }
+
+  // Audio is small and arrives first on a slow link; while video trails it, more video is on its way.
+  #tracksApart() {
+    const ends = [this.videoSb, this.audioSb].flatMap((sb) => sb?.getBufferedRanges().at(-1)?.[1] ?? []);
+    return Math.max(...ends) - Math.min(...ends) > TRACK_CATCH_UP_SEC;
+  }
+
   seekToLive() {
     const bounds = this.startedPlayback ? this.getCommonBuffered() : null;
     if (!bounds) return;
+    this.rebuffering = false;
     const rawTarget = bounds.end - this.targetLatencySec;
     try {
       this.video.currentTime = Math.min(Math.max(bounds.start, rawTarget), Math.max(bounds.start, bounds.end - 0.05));
@@ -1632,6 +1699,10 @@ export class BroadcastMseSession {
   onVideoPause() {
     if (this.destroyed || this.internalPause || this.player.relocating || this.failed || this.video.error) return;
     if (!this.startedPlayback && !this.rejoinStartedAt) return;
+    if (this.rebuffering) {
+      this.rebuffering = false;
+      this.video.playbackRate = 1.0;
+    }
     // Browsers pause hidden tabs without audible sound to save power; that is not the viewer's choice.
     if (!this.userPaused && this.player.inBackground && (this.video.muted || !this.hasAudioTrack)) {
       this.pausedByBrowser = true;
@@ -2610,17 +2681,9 @@ export class BroadcastMseSession {
     if (!this.startedPlayback) {
       if (common.start < this.rejoinFloorSec - 0.1) return;
       const now = performance.now();
-      const probe = this.edgeProbe;
-      let edgeSettled = false;
-      if (!probe || now - probe.at >= 150) {
-        edgeSettled = Boolean(probe) && common.end - probe.end < ((now - probe.at) / 1000) * 1.5 + 0.1;
-        this.edgeProbe = { at: now, end: common.end };
-      }
-      const trackEnds = [this.videoSb, this.audioSb].flatMap((sb) => sb?.getBufferedRanges().at(-1)?.[1] ?? []);
-      const catchingUp = Math.max(...trackEnds) - Math.min(...trackEnds) > TRACK_CATCH_UP_SEC;
+      const atLiveEdge = this.#liveEdgeReached(common, now);
       const waited = this.firstFrameAt > 0 ? now - this.firstFrameAt : 0;
-      const ready =
-        (common.end - common.start >= 0.35 && edgeSettled && !catchingUp) || waited > (catchingUp ? 2500 : 1200);
+      const ready = (common.end - common.start >= 0.35 && atLiveEdge) || waited > (this.#tracksApart() ? 2500 : 1200);
       if (!ready) return;
 
       this.#resetRejoin();
@@ -2637,6 +2700,11 @@ export class BroadcastMseSession {
     }
 
     if (this.video.paused) return;
+
+    if (this.rebuffering) {
+      this.#tickRebuffer(common);
+      return;
+    }
 
     const ct = this.video.currentTime;
     const now = performance.now();
