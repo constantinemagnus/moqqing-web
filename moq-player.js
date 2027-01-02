@@ -49,13 +49,15 @@ const LATENCY_MODES = {
   sync: { targetSec: 0.5, relayMinMs: 500, relayMaxMs: 2500 },
   smooth: { targetSec: 1.0, relayMinMs: 1000, relayMaxMs: 4000 },
 };
-const DEFAULT_LATENCY_MODE = "sync";
+// Rides out network freezes of up to about a second, where sync already stalls.
+const DEFAULT_LATENCY_MODE = "smooth";
 
 // Outages: keep the last frame up for this long before giving up on it.
 const OUTAGE_HOLD_MS = 60_000; // relay unreachable
 const OFFLINE_GRACE_MS = 6_000; // relay reachable, but the broadcast is gone
 const REJOIN_TIMEOUT_MS = 15_000; // broadcast is back, but no playable media arrived
 const STALL_NOTICE_MS = 1500;
+const TRACK_CATCH_UP_SEC = 0.4; // steady streams stay below ~0.25s between the ends of audio and video
 const REJOIN_GAP_SEC = 0.5; // keeps rejoined media in its own buffered range
 
 const AUDIO_BATCH_SIZE = 3;
@@ -707,6 +709,136 @@ export class QueuedSourceBuffer {
   }
 }
 
+const STALL_MIN_MS = 100; // shorter waits are not visible
+const STALL_SEEK_MS = 500; // every seek makes the element wait for a moment
+const STALL_LOG_SIZE = 8;
+
+// Counts real freezes and keeps what the buffers looked like when each one began. `waiting` alone proves little:
+// browsers also fire it around seeks and for dips too short to see.
+//   underrun  a track ran out of data (the network or the publisher was late)
+//   gap       data was there, but behind a hole in the timeline (gapMs is also set if a hole only shows up later)
+//   decode    data was there and contiguous, so the browser itself fell behind
+//   phantom   over before STALL_MIN_MS; logged, not counted
+class StallLog {
+  count = 0;
+  #video;
+  #probe;
+  #closed = [];
+  #open = null;
+  #openedAt = 0;
+  #counted = false;
+  #timer = null;
+  #lastSeekAt = -Infinity;
+  #listeners;
+
+  // probe() returns null while playback isn't supposed to run, else { video, audio, targetLagSec }, the first two
+  // being sorted [start, end] ranges or null for a missing track.
+  constructor(video, probe) {
+    this.#video = video;
+    this.#probe = probe;
+    const end = () => this.#end();
+    this.#listeners = {
+      waiting: () => this.#begin(),
+      seeking: () => {
+        this.#lastSeekAt = performance.now();
+        this.#findGap();
+      },
+      playing: end,
+      pause: end,
+      emptied: end,
+    };
+    for (const [type, fn] of Object.entries(this.#listeners)) video.addEventListener(type, fn);
+  }
+
+  // Oldest first, including one that is still going on.
+  get events() {
+    if (!this.#open) return this.#closed;
+    return [...this.#closed, { ...this.#open, durationMs: Math.round(performance.now() - this.#openedAt), ongoing: true }];
+  }
+
+  reset() {
+    this.#drop();
+    this.#closed = [];
+    this.count = 0;
+  }
+
+  destroy() {
+    this.#drop();
+    for (const [type, fn] of Object.entries(this.#listeners)) this.#video.removeEventListener(type, fn);
+  }
+
+  #begin() {
+    const v = this.#video;
+    const now = performance.now();
+    if (this.#open || v.paused || v.seeking || now - this.#lastSeekAt < STALL_SEEK_MS) return;
+    const state = this.#probe();
+    if (!state) return;
+    const at = v.currentTime;
+    const ahead = (ranges) => {
+      const current = ranges?.find(([start, end]) => at >= start - 0.05 && at <= end + 0.05);
+      return ranges ? Number(Math.max(0, (current?.[1] ?? at) - at).toFixed(3)) : null;
+    };
+    const tracks = [ahead(state.video), ahead(state.audio)];
+    this.#open = {
+      time: new Date().toISOString(),
+      positionSec: Number(at.toFixed(3)),
+      durationMs: 0,
+      kind: null,
+      readyState: v.readyState,
+      bufferAheadSec: Math.min(...tracks.filter((t) => t !== null)),
+      videoAheadSec: tracks[0],
+      audioAheadSec: tracks[1],
+      bufferedRangesCount: v.buffered.length,
+      gapMs: null,
+      targetLagSec: state.targetLagSec,
+      playbackRate: v.playbackRate,
+      hidden: document.hidden,
+    };
+    this.#openedAt = now;
+    this.#counted = false;
+    this.#findGap();
+    this.#open.kind = this.#open.gapMs !== null ? "gap" : this.#open.bufferAheadSec < 0.15 ? "underrun" : "decode";
+    this.#timer = window.setTimeout(() => this.#countOnce(), STALL_MIN_MS);
+  }
+
+  // A hole right after the playhead. Checked again when the player jumps, because its far side may arrive later.
+  #findGap() {
+    if (!this.#open || this.#open.gapMs !== null) return;
+    const at = this.#open.positionSec;
+    const { buffered } = this.#video;
+    let end = at;
+    for (let i = 0; i < buffered.length; i++) {
+      if (buffered.start(i) <= at + 0.05) end = Math.max(end, buffered.end(i));
+      else if (end - at < 0.15) {
+        this.#open.gapMs = Math.round((buffered.start(i) - end) * 1000);
+        return;
+      } else return;
+    }
+  }
+
+  #countOnce() {
+    if (this.#counted) return;
+    this.#counted = true;
+    this.count++;
+  }
+
+  #end() {
+    const event = this.#open;
+    if (!event) return;
+    const durationMs = performance.now() - this.#openedAt;
+    this.#drop();
+    if (durationMs >= STALL_MIN_MS) this.#countOnce();
+    event.durationMs = Math.round(durationMs);
+    if (durationMs < STALL_MIN_MS) event.kind = "phantom";
+    this.#closed = [...this.#closed, event].slice(-STALL_LOG_SIZE);
+  }
+
+  #drop() {
+    window.clearTimeout(this.#timer);
+    this.#open = null;
+  }
+}
+
 export class MoqMsePlayer extends EventTarget {
   constructor(videoEl, { relayUrl, broadcastName, latencyMode = DEFAULT_LATENCY_MODE } = {}) {
     super();
@@ -717,8 +849,16 @@ export class MoqMsePlayer extends EventTarget {
     // Live consumers watch this signal, so a preset change applies without re-subscribing.
     this.relayDelay = new Signal(this.#relayDelayFor(this.latencyMode));
     this.relocating = false;
-    this.telemetry = { videoBytes: 0, gopSec: null, stalls: 0 };
-    this.#lastSeekAt = -Infinity;
+    this.telemetry = { videoBytes: 0, gopSec: null };
+    this.#stalls = new StallLog(videoEl, () => {
+      const session = this.#activeSession;
+      if (!session?.startedPlayback) return null;
+      return {
+        video: session.videoSb?.getBufferedRanges() ?? null,
+        audio: session.audioSb?.getBufferedRanges() ?? null,
+        targetLagSec: this.targetLatencySec,
+      };
+    });
 
     this.state = {
       status: "connecting", // connecting | loading | live | offline | error | unsupported
@@ -753,14 +893,6 @@ export class MoqMsePlayer extends EventTarget {
     }
 
     this.#onVideoWaiting = () => this.#activeSession?.tickPlayback(true);
-    this.#onVideoSeeking = () => {
-      this.#lastSeekAt = performance.now();
-    };
-    // Every seek makes the element wait for a moment; only an unprompted wait is a stall.
-    this.#onVideoStall = () => {
-      const interrupted = this.#activeSession?.startedPlayback && !this.video.paused && !this.video.seeking;
-      if (interrupted && performance.now() - this.#lastSeekAt > 500) this.telemetry.stalls++;
-    };
     this.#onVideoCanPlay = () => this.#activeSession?.tickPlayback(false);
     this.#onVideoPause = () => this.#activeSession?.onVideoPause();
     this.#onVideoPlay = () => this.#activeSession?.onVideoPlay();
@@ -776,8 +908,6 @@ export class MoqMsePlayer extends EventTarget {
     };
     document.addEventListener("visibilitychange", this.#onVisibilityChange);
 
-    this.video.addEventListener("seeking", this.#onVideoSeeking);
-    this.video.addEventListener("waiting", this.#onVideoStall);
     this.video.addEventListener("waiting", this.#onVideoWaiting);
     this.video.addEventListener("stalled", this.#onVideoWaiting);
     this.video.addEventListener("canplay", this.#onVideoCanPlay);
@@ -794,9 +924,7 @@ export class MoqMsePlayer extends EventTarget {
   #sessionGen;
   #activeSession;
   #destroyed;
-  #lastSeekAt;
-  #onVideoSeeking;
-  #onVideoStall;
+  #stalls;
   #onVideoWaiting;
   #onVideoCanPlay;
   #onVideoPause;
@@ -887,7 +1015,8 @@ export class MoqMsePlayer extends EventTarget {
     }
     this.state.manualRendition = null;
     this.#activeBroadcast = null;
-    this.telemetry = { videoBytes: 0, gopSec: null, stalls: 0 };
+    this.telemetry = { videoBytes: 0, gopSec: null };
+    this.#stalls.reset();
     this.#teardownSession();
     this.#setState({
       status: "connecting",
@@ -975,6 +1104,8 @@ export class MoqMsePlayer extends EventTarget {
 
     return {
       ...this.telemetry,
+      stalls: this.#stalls.count,
+      recentStalls: this.#stalls.events,
       status: this.state.status,
       reconnecting: this.state.reconnecting,
       paused: this.video.paused,
@@ -1013,8 +1144,7 @@ export class MoqMsePlayer extends EventTarget {
     this.#conn?.close();
     this.#conn = null;
     document.removeEventListener("visibilitychange", this.#onVisibilityChange);
-    this.video.removeEventListener("seeking", this.#onVideoSeeking);
-    this.video.removeEventListener("waiting", this.#onVideoStall);
+    this.#stalls.destroy();
     this.video.removeEventListener("waiting", this.#onVideoWaiting);
     this.video.removeEventListener("stalled", this.#onVideoWaiting);
     this.video.removeEventListener("canplay", this.#onVideoCanPlay);
@@ -2475,7 +2605,8 @@ export class BroadcastMseSession {
     if (!common) return;
 
     // 1. Start (or rejoin): wait for ~0.35s of buffer and for the join burst to finish, so that the chosen start
-    // position really is the target distance from the live edge. Never wait longer than 1.2s.
+    // position really is the target distance from the live edge. Audio arrives first on a slow link, and while video
+    // still trails it the burst isn't over, however slowly it grows. Never wait longer than 1.2s, or 2.5s for that.
     if (!this.startedPlayback) {
       if (common.start < this.rejoinFloorSec - 0.1) return;
       const now = performance.now();
@@ -2485,8 +2616,11 @@ export class BroadcastMseSession {
         edgeSettled = Boolean(probe) && common.end - probe.end < ((now - probe.at) / 1000) * 1.5 + 0.1;
         this.edgeProbe = { at: now, end: common.end };
       }
+      const trackEnds = [this.videoSb, this.audioSb].flatMap((sb) => sb?.getBufferedRanges().at(-1)?.[1] ?? []);
+      const catchingUp = Math.max(...trackEnds) - Math.min(...trackEnds) > TRACK_CATCH_UP_SEC;
+      const waited = this.firstFrameAt > 0 ? now - this.firstFrameAt : 0;
       const ready =
-        (common.end - common.start >= 0.35 && edgeSettled) || (this.firstFrameAt > 0 && now - this.firstFrameAt > 1200);
+        (common.end - common.start >= 0.35 && edgeSettled && !catchingUp) || waited > (catchingUp ? 2500 : 1200);
       if (!ready) return;
 
       this.#resetRejoin();

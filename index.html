@@ -592,6 +592,11 @@
         display: block;
       }
 
+      /* Holds the focus itself after a click or tap; only its items show a ring */
+      .quality-popover:focus {
+        outline: none;
+      }
+
       .quality-popover :focus-visible {
         outline: 2px solid rgba(255, 255, 255, 0.7);
         outline-offset: -2px;
@@ -1014,7 +1019,7 @@
           </div>
         </div>
 
-        <div id="quality-menu" class="quality-popover" popover="auto" role="menu" aria-label="Playback settings">
+        <div id="quality-menu" class="quality-popover" popover="auto" role="menu" tabindex="-1" aria-label="Playback settings">
           <div id="quality-section" class="quality-section" role="group" aria-labelledby="quality-header" hidden>
             <p id="quality-header" class="quality-header">Quality</p>
             <div id="quality-list" class="quality-list" role="none"></div>
@@ -1105,9 +1110,9 @@
     </script>
     <script type="module">
       // Browsers cache these for hours but always refetch this page: bump a file's v whenever it changes.
-      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=3";
+      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=4";
       import { AudioBoost } from "./audio-boost.js?v=2";
-      import { StatsHud } from "./stats-hud.js?v=3";
+      import { StatsHud } from "./stats-hud.js?v=4";
 
       // Conditional polyfills for browsers lacking native Popover or Invoker Commands support (L11: pinned versions).
       if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -1323,11 +1328,20 @@
       playerEl.addEventListener("pointerleave", (ev) => {
         if (ev.pointerType === "mouse") hideChrome();
       });
+      // A click from the keyboard has no click count. Only then does an item get the focus (and its ring) right away.
+      let openedByPointer = false;
+      qualityBtn.addEventListener("click", (ev) => {
+        openedByPointer = ev.detail > 0;
+      });
       qualityMenu.addEventListener("toggle", () => {
         const open = isQualityOpen();
         showChrome();
         qualityBtn.setAttribute("aria-expanded", String(open));
         if (open) {
+          if (openedByPointer) {
+            qualityMenu.focus({ preventScroll: true });
+            return;
+          }
           const items = menuItems();
           (items.find((el) => el.getAttribute("aria-checked") === "true") || items[0])?.focus();
         }
@@ -1349,7 +1363,7 @@
         } else if (ev.key === "ArrowUp" || ev.key === "ArrowLeft") {
           ev.preventDefault();
           ev.stopPropagation();
-          rows[(idx - 1 + rows.length) % rows.length].focus();
+          rows[(Math.max(idx, 0) - 1 + rows.length) % rows.length].focus();
         } else if (ev.key === "Home") {
           ev.preventDefault();
           ev.stopPropagation();

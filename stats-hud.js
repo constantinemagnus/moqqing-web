@@ -279,6 +279,7 @@ export class StatsHud {
       frames: d.totalFrames,
       dropsPerSec: d.dropsPerSec,
       stalls: d.stalls,
+      recentStalls: d.recentStalls,
       hdrDisplay: window.matchMedia("(dynamic-range: high)").matches,
       browser: navigator.userAgent,
     };
