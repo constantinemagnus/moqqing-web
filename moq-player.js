@@ -222,6 +222,43 @@ export function describeColorSpace(color) {
   return "SDR";
 }
 
+const PRIMARIES_LABELS = { 1: "BT.709", 9: "BT.2020", 12: "P3" };
+
+// Bits per sample as far as the codec string states it.
+function codecBitDepth(codec) {
+  const parts = String(codec || "").split(".");
+  switch (classifyVideoCodec(codec)) {
+    case "av1":
+      return Number.parseInt(parts[3], 10) || null;
+    case "hevc":
+      return { 1: 8, 2: 10 }[parts[1]] ?? null; // Main, Main 10
+    case "h264":
+      return parts[1]?.toLowerCase().startsWith("6e") ? 10 : 8; // High 10
+    default:
+      return null;
+  }
+}
+
+// MaxCLL / MaxFALL in nits from a raw `clli` box: 8 header bytes, then two 16-bit values.
+function parseClliBox(raw) {
+  if (!raw || raw.byteLength < 12) return null;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  return { maxCll: view.getUint16(8, false), maxFall: view.getUint16(10, false) };
+}
+
+// Like describeColorSpace(), with everything that is known about an HDR stream.
+export function describeColorDetail(color, bitDepth = null, contentLight = null) {
+  if (!isHdrColor(color)) return describeColorSpace(color);
+  const parts = [color.transfer === 16 ? "PQ" : "HLG"];
+  if (PRIMARIES_LABELS[color.primaries]) parts.push(PRIMARIES_LABELS[color.primaries]);
+  if (bitDepth) parts.push(`${bitDepth}-bit`);
+  // Zero means "unknown" in this metadata.
+  const { maxCll = 0, maxFall = 0 } = contentLight ?? {};
+  if (maxCll > 0 && maxFall > 0) parts.push(`MaxCLL/FALL ${Math.round(maxCll)}/${Math.round(maxFall)} nits`);
+  else if (maxCll > 0) parts.push(`MaxCLL ${Math.round(maxCll)} nits`);
+  return parts.join(" · ");
+}
+
 export function getRenditionMeta(name, config) {
   let cmafInit = null;
   try {
@@ -276,6 +313,8 @@ export function getRenditionMeta(name, config) {
     codec: config?.codec || "",
     hdr,
     color: effectiveColor,
+    bitDepth: codecBitDepth(config?.codec),
+    contentLight: effectiveColor?.contentLight ?? parseClliBox(cmafInit?.extraBoxes?.clli),
     shortLabel,
     title,
     subtitle,
@@ -678,6 +717,8 @@ export class MoqMsePlayer extends EventTarget {
     // Live consumers watch this signal, so a preset change applies without re-subscribing.
     this.relayDelay = new Signal(this.#relayDelayFor(this.latencyMode));
     this.relocating = false;
+    this.telemetry = { videoBytes: 0, gopSec: null, stalls: 0 };
+    this.#lastSeekAt = -Infinity;
 
     this.state = {
       status: "connecting", // connecting | loading | live | offline | error | unsupported
@@ -712,6 +753,14 @@ export class MoqMsePlayer extends EventTarget {
     }
 
     this.#onVideoWaiting = () => this.#activeSession?.tickPlayback(true);
+    this.#onVideoSeeking = () => {
+      this.#lastSeekAt = performance.now();
+    };
+    // Every seek makes the element wait for a moment; only an unprompted wait is a stall.
+    this.#onVideoStall = () => {
+      const interrupted = this.#activeSession?.startedPlayback && !this.video.paused && !this.video.seeking;
+      if (interrupted && performance.now() - this.#lastSeekAt > 500) this.telemetry.stalls++;
+    };
     this.#onVideoCanPlay = () => this.#activeSession?.tickPlayback(false);
     this.#onVideoPause = () => this.#activeSession?.onVideoPause();
     this.#onVideoPlay = () => this.#activeSession?.onVideoPlay();
@@ -727,6 +776,8 @@ export class MoqMsePlayer extends EventTarget {
     };
     document.addEventListener("visibilitychange", this.#onVisibilityChange);
 
+    this.video.addEventListener("seeking", this.#onVideoSeeking);
+    this.video.addEventListener("waiting", this.#onVideoStall);
     this.video.addEventListener("waiting", this.#onVideoWaiting);
     this.video.addEventListener("stalled", this.#onVideoWaiting);
     this.video.addEventListener("canplay", this.#onVideoCanPlay);
@@ -743,6 +794,9 @@ export class MoqMsePlayer extends EventTarget {
   #sessionGen;
   #activeSession;
   #destroyed;
+  #lastSeekAt;
+  #onVideoSeeking;
+  #onVideoStall;
   #onVideoWaiting;
   #onVideoCanPlay;
   #onVideoPause;
@@ -833,6 +887,7 @@ export class MoqMsePlayer extends EventTarget {
     }
     this.state.manualRendition = null;
     this.#activeBroadcast = null;
+    this.telemetry = { videoBytes: 0, gopSec: null, stalls: 0 };
     this.#teardownSession();
     this.#setState({
       status: "connecting",
@@ -895,6 +950,16 @@ export class MoqMsePlayer extends EventTarget {
     }
   }
 
+  // Round trip to the relay, or null where the browser doesn't report it.
+  async getRttMs() {
+    try {
+      const ms = (await this.#conn?.stats())?.rtt?.asMillis();
+      return ms > 0 ? ms : null;
+    } catch {
+      return null;
+    }
+  }
+
   getStats() {
     const session = this.#activeSession;
     const vq = typeof this.video.getVideoPlaybackQuality === "function"
@@ -906,15 +971,24 @@ export class MoqMsePlayer extends EventTarget {
     const aEnd = aRanges.length > 0 ? aRanges[aRanges.length - 1][1] : null;
     const common = session?.getCommonBuffered();
     const ct = this.video.currentTime || 0;
+    const rendition = this.state.activeRendition;
 
     return {
+      ...this.telemetry,
       status: this.state.status,
+      reconnecting: this.state.reconnecting,
+      paused: this.video.paused,
       transport: this.state.transport || "connecting",
-      rendition: this.state.activeRendition,
+      rendition,
       videoWidth: this.video.videoWidth || this.state.activeRendition?.width || 0,
       videoHeight: this.video.videoHeight || this.state.activeRendition?.height || 0,
       isHdr: this.state.isHdr,
       colorLabel: this.state.colorLabel,
+      colorDetail: describeColorDetail(
+        mergeColorMetadata(rendition?.color, session?.detectedVideoColor),
+        rendition?.bitDepth,
+        rendition?.contentLight ?? session?.detectedVideoColor?.contentLight
+      ),
       audioConfig: this.state.audioConfig,
       latencySec: common ? Math.max(0, common.end - ct) : null,
       videoBufSec: vEnd !== null ? Math.max(0, vEnd - ct) : null,
@@ -939,6 +1013,8 @@ export class MoqMsePlayer extends EventTarget {
     this.#conn?.close();
     this.#conn = null;
     document.removeEventListener("visibilitychange", this.#onVisibilityChange);
+    this.video.removeEventListener("seeking", this.#onVideoSeeking);
+    this.video.removeEventListener("waiting", this.#onVideoStall);
     this.video.removeEventListener("waiting", this.#onVideoWaiting);
     this.video.removeEventListener("stalled", this.#onVideoWaiting);
     this.video.removeEventListener("canplay", this.#onVideoCanPlay);
@@ -1944,6 +2020,7 @@ export class BroadcastMseSession {
         await this.videoSb.append(seg, isRunnerValid);
         if (!isRunnerValid()) return;
         this.videoFramesAppended++;
+        this.player.telemetry.videoBytes += f.data.byteLength;
         if (f.keyframe) {
           this.#recordVideoKeyframe(f.relPtsUs / 1_000_000);
         }
@@ -1993,6 +2070,10 @@ export class BroadcastMseSession {
           return;
         }
         if (frame.keyframe) {
+          // Only between neighbouring groups: after a gap the distance says nothing about the encoder.
+          if (lastKeyframePtsUs !== null && !awaitingKeyframe && ptsUs > lastKeyframePtsUs) {
+            this.player.telemetry.gopSec = (ptsUs - lastKeyframePtsUs) / 1_000_000;
+          }
           lastKeyframePtsUs = ptsUs;
         }
 

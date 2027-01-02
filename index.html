@@ -289,12 +289,12 @@
         inset-block-start: calc(max(var(--edge), env(safe-area-inset-top)) + 2.5rem);
         inset-inline-end: max(var(--edge), env(safe-area-inset-right));
         z-index: 5;
-        min-inline-size: 16rem;
-        max-inline-size: min(22rem, calc(100% - 1.5rem));
-        padding: 0.65rem 0.85rem;
+        /* Fixed width, so the card doesn't breathe with its numbers */
+        inline-size: min(26rem, calc(100% - 1.5rem));
+        padding: 0.5rem 0.75rem 0.65rem;
         border-radius: 0.65rem;
-        background: rgba(7, 10, 18, 0.78);
-        backdrop-filter: blur(10px);
+        background: rgba(10, 14, 24, 0.72);
+        backdrop-filter: blur(8px);
         color: var(--text);
         font: 500 0.75rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-variant-numeric: tabular-nums;
@@ -320,6 +320,49 @@
         text-align: end;
         color: var(--text);
         overflow-wrap: anywhere;
+      }
+
+      .stats-grid dd[data-level="warn"] {
+        color: #fbbf24;
+      }
+
+      .stats-grid dd[data-level="bad"] {
+        color: #f87171;
+      }
+
+      .stats-spark {
+        inline-size: 72px;
+        block-size: 16px;
+        margin-inline-end: 0.6rem;
+        vertical-align: text-bottom;
+      }
+
+      .stats-spark path {
+        fill: none;
+        stroke: var(--accent);
+        stroke-width: 1.5;
+        stroke-linejoin: round;
+        stroke-linecap: round;
+      }
+
+      .stats-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-block-end: 0.3rem;
+        color: var(--muted);
+      }
+
+      .stats-copy {
+        position: relative;
+        min-inline-size: 3.75rem;
+        padding: 0.25rem 0.6rem;
+        border: 0;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        color: var(--text);
+        font: 600 0.7rem/1.2 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        cursor: pointer;
       }
 
       /* Bottom player control bar */
@@ -374,6 +417,9 @@
 
       /* Touch browsers keep :hover stuck after a tap, which made the last-tapped button look different */
       @media (hover: hover) {
+        .stats-copy:hover {
+          background: rgba(255, 255, 255, 0.18);
+        }
         .ctrl-btn:hover,
         .room-chip:hover,
         .live-btn:hover,
@@ -761,6 +807,11 @@
           position: absolute;
           inset: calc((2rem - 2.75rem) / 2) 0;
         }
+        .stats-copy::after {
+          content: "";
+          position: absolute;
+          inset: -0.75rem -0.4rem;
+        }
         .top-group,
         .room-switcher {
           row-gap: 0.75rem;
@@ -840,9 +891,7 @@
           </div>
         </div>
 
-        <section id="stats-hud" class="stats-hud" aria-label="Stream playback statistics" hidden>
-          <dl id="stats-grid" class="stats-grid"></dl>
-        </section>
+        <section id="stats-hud" class="stats-hud" aria-label="Stream playback statistics" hidden></section>
 
         <div class="controls-bar" id="controls-bar">
           <div class="controls-group">
@@ -1007,9 +1056,10 @@
       }
     </script>
     <script type="module">
-      // Browsers cache these for hours but always refetch this page: bump v whenever either file changes.
-      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=2";
+      // Browsers cache these for hours but always refetch this page: bump a file's v whenever it changes.
+      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=3";
       import { AudioBoost } from "./audio-boost.js?v=2";
+      import { StatsHud } from "./stats-hud.js?v=3";
 
       // Conditional polyfills for browsers lacking native Popover or Invoker Commands support (L11: pinned versions).
       if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -1053,7 +1103,6 @@
       const video = document.getElementById("video");
       const roomSwitcher = document.getElementById("room-switcher");
       const statsHud = document.getElementById("stats-hud");
-      const statsGrid = document.getElementById("stats-grid");
 
       const playBtn = document.getElementById("play-btn");
       const iconPlay = document.getElementById("icon-play");
@@ -1795,49 +1844,31 @@
       }
 
       // Stats HUD
-      let statsVisible = false;
-      function updateStatsHud() {
-        const s = player.getStats();
-        if (s.latencySec !== null && !liveBtn.hidden) {
-          const behind = s.latencySec > s.targetLatencySec + 1.5 || video.paused;
-          liveBtn.classList.toggle("live-btn--behind", behind);
-          liveText.textContent = behind ? `LIVE (-${s.latencySec.toFixed(1)}s)` : "LIVE";
-        }
-        if (!statsVisible) return;
+      const stats = new StatsHud({
+        root: statsHud,
+        player,
+        video,
+        formatBitrate: formatBitrateLabel,
+        extras: () => ({ room, latencyMode: player.latencyMode, nightMode: audioBoost.mode }),
+      });
 
-        const r = s.rendition;
-        const rows = [
-          ["Transport", s.transport],
-          ["Video", r ? `${s.videoWidth}×${s.videoHeight} · ${r.codec}` : "—"],
-          ["Color", s.colorLabel],
-          ["Bitrate", formatBitrateLabel(r?.bitrate) || "—"],
-          ["Audio", s.audioConfig ? `${s.audioConfig.codec} · ${s.audioConfig.sampleRate / 1000}kHz` : "—"],
-          ["Buffer", `V ${s.videoBufSec !== null ? `${s.videoBufSec.toFixed(2)}s` : "—"} / A ${s.audioBufSec !== null ? `${s.audioBufSec.toFixed(2)}s` : "—"}`],
-          ["Live lag", s.latencySec !== null ? `${s.latencySec.toFixed(2)}s of ${s.targetLatencySec}s (${s.playbackRate.toFixed(2)}x)` : "—"],
-          ["Dropped", `${s.droppedFrames} / ${s.totalFrames}`],
-        ];
-        const frag = document.createDocumentFragment();
-        for (const [label, val] of rows) {
-          const dt = document.createElement("dt");
-          dt.textContent = label;
-          const dd = document.createElement("dd");
-          dd.textContent = val;
-          frag.append(dt, dd);
-        }
-        statsGrid.replaceChildren(frag);
+      function updateStats() {
+        const s = stats.tick();
+        if (s.latencySec === null || liveBtn.hidden) return;
+        const behind = s.latencySec > s.targetLatencySec + 1.5 || video.paused;
+        liveBtn.classList.toggle("live-btn--behind", behind);
+        liveText.textContent = behind ? `LIVE (-${s.latencySec.toFixed(1)}s)` : "LIVE";
       }
 
       function toggleStats() {
-        statsVisible = !statsVisible;
-        statsHud.hidden = !statsVisible;
-        statsBtn.setAttribute("aria-pressed", String(statsVisible));
-        menuStats.setAttribute("aria-checked", String(statsVisible));
-        updateStatsHud();
+        stats.setVisible(!stats.visible);
+        statsBtn.setAttribute("aria-pressed", String(stats.visible));
+        menuStats.setAttribute("aria-checked", String(stats.visible));
       }
       statsBtn.addEventListener("click", toggleStats);
       menuStats.addEventListener("click", toggleStats);
 
-      window.setInterval(updateStatsHud, 500);
+      window.setInterval(updateStats, 500);
 
       // Keyboard shortcuts (ignore when typing, inside range slider, or while quality menu is open)
       function onShortcut(ev) {
