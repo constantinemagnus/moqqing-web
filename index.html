@@ -153,7 +153,8 @@
       .room-chip,
       .live-btn,
       .hdr-badge,
-      .viewer-count {
+      .viewer-count,
+      .reconnect-pill {
         position: relative;
         display: inline-flex;
         align-items: center;
@@ -239,8 +240,47 @@
 
       .live-btn[hidden],
       .hdr-badge[hidden],
-      .viewer-count[hidden] {
+      .viewer-count[hidden],
+      .reconnect-pill[hidden] {
         display: none;
+      }
+
+      /* Shown even while the rest of the overlay is hidden; takes the viewer count's corner */
+      .reconnect-pill {
+        color: rgba(255, 255, 255, 0.78);
+      }
+
+      .reconnect-pill:not([hidden]) + .viewer-count {
+        display: none;
+      }
+
+      /* Left behind in the page while the video is in its own window */
+      .pip-note {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.9rem;
+        pointer-events: none;
+      }
+
+      .pip-note[hidden] {
+        display: none;
+      }
+
+      /* Inside the Document Picture-in-Picture window */
+      .player--pip .controls-bar {
+        justify-content: center;
+        transition: opacity 140ms ease;
+        opacity: 0;
+        pointer-events: auto;
+      }
+
+      .player--pip:hover .controls-bar,
+      .player--pip .controls-bar:has(:focus-visible) {
+        opacity: 1;
       }
 
       /* Optional stats HUD (top-right) */
@@ -785,6 +825,7 @@
             <span id="hdr-badge" class="hdr-badge" hidden>HDR</span>
           </div>
           <div class="top-group top-group--end">
+            <span id="reconnect-pill" class="reconnect-pill" role="status" hidden>Reconnecting…</span>
             <span id="viewer-count" class="viewer-count top-fade" role="status" aria-live="polite" hidden>
               <svg class="viewer-count-icon" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
                 <path
@@ -890,10 +931,27 @@
               <button class="segment" type="button" role="menuitemradio" data-value="cover">Fill</button>
             </div>
           </div>
+          <div class="menu-setting" role="group" aria-labelledby="latency-label">
+            <span id="latency-label">Latency</span>
+            <div id="latency-options" class="segmented" role="none">
+              <button class="segment" type="button" role="menuitemradio" data-value="sync" title="Closest to live">Sync</button>
+              <button class="segment" type="button" role="menuitemradio" data-value="smooth" title="Larger buffer for unstable networks">Smooth</button>
+            </div>
+          </div>
+          <div class="menu-setting" role="group" aria-labelledby="night-label">
+            <span id="night-label">Night mode</span>
+            <div id="night-options" class="segmented" role="none">
+              <button class="segment" type="button" role="menuitemradio" data-value="off">Off</button>
+              <button class="segment" type="button" role="menuitemradio" data-value="on" title="Evens out loud and quiet parts">On</button>
+              <button class="segment" type="button" role="menuitemradio" data-value="boost" title="Night mode at 200% volume">200%</button>
+            </div>
+          </div>
           <button id="menu-stats" class="quality-row menu-stats" type="button" role="menuitemcheckbox" aria-checked="false">
             <span class="quality-row-title">Stream statistics</span>
           </button>
         </div>
+
+        <p id="pip-note" class="pip-note" hidden>Playing in picture-in-picture</p>
 
         <button id="unmute-btn" class="unmute-btn" type="button" hidden>Tap to unmute</button>
 
@@ -950,6 +1008,7 @@
     </script>
     <script type="module">
       import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js";
+      import { AudioBoost } from "./audio-boost.js";
 
       // Conditional polyfills for browsers lacking native Popover or Invoker Commands support (L11: pinned versions).
       if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
@@ -967,6 +1026,7 @@
       const VOLUME_KEY = "moqqing:volume";
       const MUTED_KEY = "moqqing:muted";
       const FIT_KEY = "moqqing:fit";
+      const LATENCY_KEY = "moqqing:latency";
       const CHROME_HIDE_MS = 2500;
       const VOLUME_STEP = 0.05;
 
@@ -1016,6 +1076,8 @@
       const qualityMenu = document.getElementById("quality-menu");
       const qualitySection = document.getElementById("quality-section");
       const fitOptions = document.getElementById("fit-options");
+      const latencyOptions = document.getElementById("latency-options");
+      const nightOptions = document.getElementById("night-options");
       const menuStats = document.getElementById("menu-stats");
       const qualityList = document.getElementById("quality-list");
       const pipBtn = document.getElementById("pip-btn");
@@ -1025,6 +1087,8 @@
 
       const unmuteBtn = document.getElementById("unmute-btn");
       const toast = document.getElementById("toast");
+      const reconnectPill = document.getElementById("reconnect-pill");
+      const pipNote = document.getElementById("pip-note");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
       const detail = document.getElementById("status-detail");
@@ -1089,6 +1153,10 @@
       }
       if (prefs.get(MUTED_KEY) === "1") video.muted = true;
 
+      // Set while the Document Picture-in-Picture window is open
+      let pipWindow = null;
+      let syncPipControls = null;
+
       let toastTimer = null;
       function showToast(text) {
         toast.textContent = text;
@@ -1109,6 +1177,7 @@
         iconVolOn.toggleAttribute("hidden", isMuted);
         iconVolOff.toggleAttribute("hidden", !isMuted);
         muteBtn.setAttribute("aria-label", isMuted ? "Unmute" : "Mute");
+        syncPipControls?.();
       }
 
       function syncPlayUI() {
@@ -1221,6 +1290,7 @@
       function applyFit() {
         video.classList.toggle("player-video--fill", fillScreen);
         syncFitOptions(fillScreen ? "cover" : "contain");
+        syncPipControls?.();
       }
       function setFill(next) {
         fillScreen = next;
@@ -1234,11 +1304,28 @@
       const player = new MoqMsePlayer(video, {
         relayUrl: RELAY_URL,
         broadcastName,
-        targetLatencySec: 1.0,
+        latencyMode: prefs.get(LATENCY_KEY) ?? undefined,
       });
 
       // Expose cleanly for live debugging
       window.__moqPlayer = player;
+
+      const syncLatencyOptions = bindSegmented(latencyOptions, (mode) => {
+        player.setLatencyMode(mode);
+        prefs.set(LATENCY_KEY, player.latencyMode);
+        syncLatencyOptions(player.latencyMode);
+        showToast(mode === "sync" ? "Sync" : "Smooth");
+      });
+      syncLatencyOptions(player.latencyMode);
+
+      // Off on every visit: the audio graph can only start from a user gesture.
+      const audioBoost = new AudioBoost(video);
+      const syncNightOptions = bindSegmented(nightOptions, async (mode) => {
+        const applied = await audioBoost.setMode(mode);
+        syncNightOptions(audioBoost.mode);
+        showToast(!applied ? "Night mode unavailable" : { off: "Night mode off", on: "Night mode", boost: "Boost 200%" }[mode]);
+      });
+      syncNightOptions(audioBoost.mode);
 
       let lastQualityRenderKey = "";
 
@@ -1346,7 +1433,8 @@
         renderQualityMenu(state);
 
         const isLive = state.status === "live";
-        liveBtn.hidden = !isLive;
+        reconnectPill.hidden = !state.reconnecting;
+        liveBtn.hidden = !isLive || state.reconnecting;
         hdrBadge.hidden = !(isLive && state.isHdr);
         if (isLive && state.isHdr) {
           hdrBadge.textContent = state.colorLabel.includes("HLG") ? "HLG" : "HDR";
@@ -1452,6 +1540,11 @@
       video.addEventListener("click", (ev) => {
         // The click that ends a pinch or dismisses the menu is not a tap on the video.
         if (performance.now() < suppressClickUntil || menuWasOpenOnDown) return;
+        // Timers in the hidden main tab are throttled, so the small window toggles right away.
+        if (pipWindow) {
+          togglePlayPause();
+          return;
+        }
         if (player.state.autoplayBlocked) {
           setUnmutedVolume();
           player.jumpToLive();
@@ -1489,7 +1582,7 @@
       });
 
       video.addEventListener("dblclick", () => {
-        if (performance.now() < suppressClickUntil || menuWasOpenOnDown) return;
+        if (performance.now() < suppressClickUntil || menuWasOpenOnDown || pipWindow) return;
         if (clickDelayTimer) {
           window.clearTimeout(clickDelayTimer);
           clickDelayTimer = null;
@@ -1497,7 +1590,7 @@
         if (preSingleTogglePaused !== null && performance.now() - lastSingleToggleAt < 650) {
           // L1 + L3: restore previous play/pause state even if click #2 arrived after the single-click timer.
           if (preSingleTogglePaused && !video.paused) {
-            video.pause();
+            player.pause();
           } else if (!preSingleTogglePaused && video.paused) {
             video.play().catch(() => {});
           }
@@ -1559,7 +1652,7 @@
         if (video.paused) {
           player.jumpToLive();
         } else {
-          video.pause();
+          player.pause();
         }
         showChrome();
       }
@@ -1575,6 +1668,10 @@
 
       async function toggleFullscreen() {
         try {
+          if (pipWindow) {
+            pipWindow.close();
+            return;
+          }
           if (document.fullscreenElement || document.webkitFullscreenElement) {
             await (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
             return;
@@ -1616,20 +1713,84 @@
         }
       });
 
-      // Picture-in-Picture
-      if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function") {
-        pipBtn.hidden = false;
-        pipBtn.addEventListener("click", async () => {
-          try {
-            if (document.pictureInPictureElement) {
-              await document.exitPictureInPicture();
-            } else {
-              await video.requestPictureInPicture();
-            }
-          } catch {
-            // Ignore PiP rejection
+      // Picture-in-Picture: our own small window with mute/live/Fit where the browser has one (desktop), otherwise the
+      // standard <video> one. The video element itself moves, so the stream never restarts.
+      const canDocumentPip = "documentPictureInPicture" in window && window.matchMedia("(pointer: fine)").matches;
+      const canVideoPip = document.pictureInPictureEnabled && typeof video.requestPictureInPicture === "function";
+
+      async function openDocumentPip() {
+        const win = await window.documentPictureInPicture.requestWindow({ width: 480, height: 270 });
+        const doc = win.document;
+        doc.title = `${room} · moqqing`;
+        doc.head.append(document.querySelector("style").cloneNode(true));
+
+        const root = doc.createElement("div");
+        root.className = "player player--pip";
+        const bar = doc.createElement("div");
+        bar.className = "controls-bar";
+
+        const pipMute = muteBtn.cloneNode(true);
+        const pipLive = doc.createElement("button");
+        const pipFit = doc.createElement("button");
+        for (const btn of [pipMute, pipLive, pipFit]) {
+          btn.type = "button";
+          btn.className = "ctrl-btn";
+          btn.removeAttribute("id");
+        }
+        const [pipVolOn, pipVolOff] = pipMute.querySelectorAll("svg");
+        const pipLiveDot = doc.createElement("span");
+        pipLiveDot.className = "room-dot";
+        pipLive.append(pipLiveDot, "LIVE");
+        pipLive.setAttribute("aria-label", "Jump to live");
+        pipMute.addEventListener("click", toggleMute);
+        pipLive.addEventListener("click", () => player.jumpToLive());
+        pipFit.addEventListener("click", () => setFill(!fillScreen));
+        bar.append(pipMute, pipLive, pipFit);
+        root.append(bar);
+        doc.body.append(root);
+
+        pipWindow = win;
+        syncPipControls = () => {
+          const isMuted = video.muted || video.volume === 0;
+          pipVolOn.toggleAttribute("hidden", isMuted);
+          pipVolOff.toggleAttribute("hidden", !isMuted);
+          pipMute.setAttribute("aria-label", isMuted ? "Unmute" : "Mute");
+          pipFit.textContent = fillScreen ? "Fit" : "Fill";
+        };
+        syncPipControls();
+        pipNote.hidden = false;
+        pipBtn.setAttribute("aria-pressed", "true");
+
+        doc.addEventListener("keydown", onShortcut);
+        win.addEventListener("pagehide", () => {
+          pipWindow = null;
+          syncPipControls = null;
+          pipNote.hidden = true;
+          pipBtn.setAttribute("aria-pressed", "false");
+          player.relocateVideo(() => playerEl.prepend(video));
+        }, { once: true });
+
+        await player.relocateVideo(() => root.prepend(video));
+      }
+
+      async function togglePip() {
+        try {
+          if (pipWindow) {
+            pipWindow.close();
+          } else if (document.pictureInPictureElement) {
+            await document.exitPictureInPicture();
+          } else if (canDocumentPip) {
+            await openDocumentPip();
+          } else {
+            await video.requestPictureInPicture();
           }
-        });
+        } catch {
+          // Ignore PiP rejection
+        }
+      }
+      if (canDocumentPip || canVideoPip) {
+        pipBtn.hidden = false;
+        pipBtn.addEventListener("click", togglePip);
       }
 
       // Stats HUD
@@ -1637,7 +1798,7 @@
       function updateStatsHud() {
         const s = player.getStats();
         if (s.latencySec !== null && !liveBtn.hidden) {
-          const behind = s.latencySec > 2.5 || video.paused;
+          const behind = s.latencySec > s.targetLatencySec + 1.5 || video.paused;
           liveBtn.classList.toggle("live-btn--behind", behind);
           liveText.textContent = behind ? `LIVE (-${s.latencySec.toFixed(1)}s)` : "LIVE";
         }
@@ -1651,7 +1812,7 @@
           ["Bitrate", formatBitrateLabel(r?.bitrate) || "—"],
           ["Audio", s.audioConfig ? `${s.audioConfig.codec} · ${s.audioConfig.sampleRate / 1000}kHz` : "—"],
           ["Buffer", `V ${s.videoBufSec !== null ? `${s.videoBufSec.toFixed(2)}s` : "—"} / A ${s.audioBufSec !== null ? `${s.audioBufSec.toFixed(2)}s` : "—"}`],
-          ["Live lag", s.latencySec !== null ? `${s.latencySec.toFixed(2)}s (${s.playbackRate.toFixed(2)}x)` : "—"],
+          ["Live lag", s.latencySec !== null ? `${s.latencySec.toFixed(2)}s of ${s.targetLatencySec}s (${s.playbackRate.toFixed(2)}x)` : "—"],
           ["Dropped", `${s.droppedFrames} / ${s.totalFrames}`],
         ];
         const frag = document.createDocumentFragment();
@@ -1678,11 +1839,12 @@
       window.setInterval(updateStatsHud, 500);
 
       // Keyboard shortcuts (ignore when typing, inside range slider, or while quality menu is open)
-      window.addEventListener("keydown", (ev) => {
+      function onShortcut(ev) {
         if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
         // Holding a key down should ramp the volume but not flap the toggles.
         if (ev.repeat && !ev.key.startsWith("Arrow")) return;
         if (isQualityOpen() || (ev.target instanceof Node && qualityMenu.contains(ev.target))) return;
+        if (pipWindow && ev.view === pipWindow && ["f", "i"].includes(ev.key.toLowerCase())) return;
         const tag = ev.target?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         switch (ev.key.toLowerCase()) {
@@ -1711,7 +1873,7 @@
           case "p":
             if (!pipBtn.hidden) {
               ev.preventDefault();
-              pipBtn.click();
+              togglePip();
             }
             break;
           case "i":
@@ -1727,7 +1889,8 @@
             nudgeVolume(-VOLUME_STEP);
             break;
         }
-      });
+      }
+      window.addEventListener("keydown", onShortcut);
 
       // Lock screen and media keys go through the same play/pause path as the button.
       const mediaSession = "mediaSession" in navigator ? navigator.mediaSession : null;

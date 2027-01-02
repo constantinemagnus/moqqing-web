@@ -43,9 +43,21 @@ import {
   SAMPLE_FLAGS_NON_SYNC,
 } from "./fmp4.js";
 
-const DEFAULT_TARGET_LATENCY_SEC = 1.0;
-const RELAY_DELAY_MIN_MS = 1000;
-const RELAY_DELAY_MAX_MS = 4000;
+// targetSec: how far playback sits behind the newest buffered media.
+// relayMinMs / relayMaxMs: how far back a subscription starts, and how long the jitter buffer waits for a late group.
+const LATENCY_MODES = {
+  sync: { targetSec: 0.5, relayMinMs: 500, relayMaxMs: 2500 },
+  smooth: { targetSec: 1.0, relayMinMs: 1000, relayMaxMs: 4000 },
+};
+const DEFAULT_LATENCY_MODE = "sync";
+
+// Outages: keep the last frame up for this long before giving up on it.
+const OUTAGE_HOLD_MS = 60_000; // relay unreachable
+const OFFLINE_GRACE_MS = 6_000; // relay reachable, but the broadcast is gone
+const REJOIN_TIMEOUT_MS = 15_000; // broadcast is back, but no playable media arrived
+const STALL_NOTICE_MS = 1500;
+const REJOIN_GAP_SEC = 0.5; // keeps rejoined media in its own buffered range
+
 const AUDIO_BATCH_SIZE = 3;
 const PAUSE_SUSPEND_DELAY_MS = 3000;
 const MAX_RESTARTS_WINDOW_MS = 20_000;
@@ -657,12 +669,15 @@ export class QueuedSourceBuffer {
 }
 
 export class MoqMsePlayer extends EventTarget {
-  constructor(videoEl, { relayUrl, broadcastName, targetLatencySec = DEFAULT_TARGET_LATENCY_SEC } = {}) {
+  constructor(videoEl, { relayUrl, broadcastName, latencyMode = DEFAULT_LATENCY_MODE } = {}) {
     super();
     this.video = videoEl;
     this.relayUrl = relayUrl;
     this.broadcastName = broadcastName;
-    this.targetLatencySec = targetLatencySec;
+    this.latencyMode = Object.hasOwn(LATENCY_MODES, latencyMode) ? latencyMode : DEFAULT_LATENCY_MODE;
+    // Live consumers watch this signal, so a preset change applies without re-subscribing.
+    this.relayDelay = new Signal(this.#relayDelayFor(this.latencyMode));
+    this.relocating = false;
 
     this.state = {
       status: "connecting", // connecting | loading | live | offline | error | unsupported
@@ -675,6 +690,7 @@ export class MoqMsePlayer extends EventTarget {
       colorLabel: "SDR",
       autoplayMuted: false,
       autoplayBlocked: false,
+      reconnecting: false, // last frame is held while media is interrupted
       transport: null,
     };
 
@@ -706,6 +722,11 @@ export class MoqMsePlayer extends EventTarget {
       this.#setState({ status: "error", error: new Error(msg) });
     };
 
+    this.#onVisibilityChange = () => {
+      if (!this.inBackground) this.#activeSession?.onForeground();
+    };
+    document.addEventListener("visibilitychange", this.#onVisibilityChange);
+
     this.video.addEventListener("waiting", this.#onVideoWaiting);
     this.video.addEventListener("stalled", this.#onVideoWaiting);
     this.video.addEventListener("canplay", this.#onVideoCanPlay);
@@ -727,6 +748,30 @@ export class MoqMsePlayer extends EventTarget {
   #onVideoPause;
   #onVideoPlay;
   #onVideoError;
+  #onVisibilityChange;
+
+  get targetLatencySec() {
+    return LATENCY_MODES[this.latencyMode].targetSec;
+  }
+
+  // A hidden tab whose video is in a picture-in-picture window is still being watched.
+  get inBackground() {
+    const doc = this.video.ownerDocument;
+    return doc.hidden && doc.pictureInPictureElement !== this.video;
+  }
+
+  #relayDelayFor(mode) {
+    const { relayMinMs, relayMaxMs } = LATENCY_MODES[mode];
+    return { min: Duration.millis(relayMinMs), max: Duration.millis(relayMaxMs) };
+  }
+
+  setLatencyMode(mode) {
+    if (!Object.hasOwn(LATENCY_MODES, mode) || mode === this.latencyMode) return;
+    this.latencyMode = mode;
+    this.relayDelay.set(this.#relayDelayFor(mode));
+    const session = this.#activeSession;
+    if (session?.startedPlayback && !this.video.paused) session.seekToLive();
+  }
 
   start() {
     if (this.#destroyed) return;
@@ -798,6 +843,7 @@ export class MoqMsePlayer extends EventTarget {
       audioConfig: null,
       isHdr: false,
       colorLabel: "SDR",
+      reconnecting: false,
     });
     this.#broadcastSignal.set(broadcastName || null);
   }
@@ -811,6 +857,12 @@ export class MoqMsePlayer extends EventTarget {
     }
   }
 
+  // Deliberate pause. Pauses the browser makes on its own (hidden muted tab) don't come through here.
+  pause() {
+    this.userPaused = true;
+    this.video.pause();
+  }
+
   jumpToLive() {
     this.userPaused = false;
     const session = this.#activeSession;
@@ -820,24 +872,27 @@ export class MoqMsePlayer extends EventTarget {
     }
     if (session.suspendedForPause) {
       session.resumeFromPause();
-      // M4: invoke play() synchronously inside the user gesture so gesture-gated browsers unlock playback.
-      this.video.play().catch(() => {});
-      return;
+    } else {
+      session.seekToLive();
     }
-    const bounds = session.getCommonBuffered();
-    if (!bounds) {
-      this.video.play().catch(() => {});
-      return;
-    }
-    const rawTarget = bounds.end - this.targetLatencySec;
-    const clamped = Math.min(Math.max(bounds.start, rawTarget), Math.max(bounds.start, bounds.end - 0.05));
-    try {
-      this.video.currentTime = clamped;
-      this.video.playbackRate = 1.0;
-    } catch {
-      // Ignore seek failures
-    }
+    // M4: invoke play() synchronously inside the user gesture so gesture-gated browsers unlock playback.
     this.video.play().catch(() => {});
+  }
+
+  // Moves the <video> element to another place or document without that counting as a pause.
+  async relocateVideo(move) {
+    const wasPlaying = !this.video.paused;
+    this.relocating = true;
+    try {
+      move();
+      // Removing a media element from its document pauses it asynchronously.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (wasPlaying && this.video.paused) await this.video.play();
+    } catch {
+      // Autoplay refused after the move; the controls show it as paused
+    } finally {
+      this.relocating = false;
+    }
   }
 
   getStats() {
@@ -864,6 +919,7 @@ export class MoqMsePlayer extends EventTarget {
       latencySec: common ? Math.max(0, common.end - ct) : null,
       videoBufSec: vEnd !== null ? Math.max(0, vEnd - ct) : null,
       audioBufSec: aEnd !== null ? Math.max(0, aEnd - ct) : null,
+      targetLatencySec: this.targetLatencySec,
       playbackRate: this.video.playbackRate,
       droppedFrames: vq?.droppedVideoFrames ?? 0,
       totalFrames: vq?.totalVideoFrames ?? 0,
@@ -882,6 +938,7 @@ export class MoqMsePlayer extends EventTarget {
     this.#rootEffect = null;
     this.#conn?.close();
     this.#conn = null;
+    document.removeEventListener("visibilitychange", this.#onVisibilityChange);
     this.video.removeEventListener("waiting", this.#onVideoWaiting);
     this.video.removeEventListener("stalled", this.#onVideoWaiting);
     this.video.removeEventListener("canplay", this.#onVideoCanPlay);
@@ -907,29 +964,43 @@ export class MoqMsePlayer extends EventTarget {
       if (broadcast) {
         if (this.#activeBroadcast !== broadcast) {
           this.#activeBroadcast = broadcast;
-          this.#startSession(broadcast);
+          if (this.#activeSession?.canHold) this.#activeSession.rebind(broadcast);
+          else this.#startSession(broadcast);
         }
         return;
       }
 
       const synced = inner.get(following.synced);
-      if (this.#activeBroadcast) {
-        this.#activeBroadcast = null;
-        this.#teardownSession();
+      const offline = synced && inner.get(this.#conn.status) === "connected";
+      this.#activeBroadcast = null;
+      const session = this.#activeSession;
+      if (session?.canHold) {
+        // Keep the last frame up. A relay that is back gets a fresh grace period to announce the broadcast again.
+        session.beginOutage();
+        const waitMs = offline ? OFFLINE_GRACE_MS : OUTAGE_HOLD_MS - (performance.now() - session.outageAt);
+        const timer = window.setTimeout(() => this.#showUnavailable(offline), Math.max(0, waitMs));
+        inner.cleanup(() => window.clearTimeout(timer));
+        return;
       }
       if (synced) {
-        this.#setState({
-          status: "offline",
-          error: null,
-          renditions: [],
-          activeRendition: null,
-          audioConfig: null,
-          isHdr: false,
-          colorLabel: "SDR",
-        });
+        this.#showUnavailable(true);
       } else {
+        this.#teardownSession();
         this.#setState({ status: "connecting", error: null });
       }
+    });
+  }
+
+  #showUnavailable(offline) {
+    this.#teardownSession();
+    this.#setState({
+      status: offline ? "offline" : "error",
+      error: offline ? null : new Error("Could not reach the relay. Still trying to reconnect."),
+      renditions: [],
+      activeRendition: null,
+      audioConfig: null,
+      isHdr: false,
+      colorLabel: "SDR",
     });
   }
 
@@ -946,7 +1017,6 @@ export class MoqMsePlayer extends EventTarget {
       video: this.video,
       broadcast,
       msInfo,
-      targetLatencySec: this.targetLatencySec,
       isCurrent: () => !this.#destroyed && gen === this.#sessionGen,
       onState: (patch) => {
         if (!this.#destroyed && gen === this.#sessionGen) {
@@ -962,6 +1032,7 @@ export class MoqMsePlayer extends EventTarget {
     this.#sessionGen++;
     const session = this.#activeSession;
     this.#activeSession = null;
+    this.state.reconnecting = false;
     if (session) {
       session.destroy();
     }
@@ -974,12 +1045,11 @@ export class MoqMsePlayer extends EventTarget {
 }
 
 export class BroadcastMseSession {
-  constructor({ player, video, broadcast, msInfo, targetLatencySec, isCurrent, onState }) {
+  constructor({ player, video, broadcast, msInfo, isCurrent, onState }) {
     this.player = player;
     this.video = video;
     this.broadcast = broadcast;
     this.msInfo = msInfo;
-    this.targetLatencySec = targetLatencySec;
     this.isCurrent = isCurrent;
     this.onState = onState;
 
@@ -1027,6 +1097,31 @@ export class BroadcastMseSession {
     this.detectedVideoColor = null;
     this.detectedVideoKey = null;
     this.restartTimestamps = [];
+
+    // Outage & rejoin: the MediaSource (and so the last frame) stays while tracks are re-subscribed
+    this.catalogGen = 0;
+    this.outageAt = 0;
+    this.rejoinStartedAt = 0;
+    this.rejoinFloorSec = 0;
+    this.edgeProbe = null;
+    this.lastAppendAt = 0;
+    this.lastSeenTime = -1;
+    this.pausedByBrowser = false;
+  }
+
+  get targetLatencySec() {
+    return this.player.targetLatencySec;
+  }
+
+  // Worth keeping on screen through an interruption: something has been shown and the buffers still work.
+  get canHold() {
+    return (
+      !this.destroyed &&
+      !this.failed &&
+      !this.restartTimer &&
+      (this.startedPlayback || this.rejoinStartedAt > 0) &&
+      this.mediaSource?.readyState === "open"
+    );
   }
 
   get userPaused() {
@@ -1038,8 +1133,116 @@ export class BroadcastMseSession {
   }
 
   start() {
-    this.paceTimer = window.setInterval(() => this.tickPlayback(false), 350);
+    this.paceTimer = window.setInterval(() => {
+      this.tickPlayback(false);
+      this.#checkInterruption();
+    }, 350);
     this.#watchCatalogLoop();
+  }
+
+  // The broadcast went away (network drop, relay restart, publisher hiccup). Play out what is buffered, then freeze.
+  beginOutage() {
+    if (this.outageAt) return;
+    this.outageAt = performance.now();
+    this.#abortTrackRunners();
+    this.onState({ reconnecting: true });
+  }
+
+  // The broadcast is back, possibly as a new publisher instance: continue in the same MediaSource.
+  rebind(broadcast) {
+    this.broadcast = broadcast;
+    this.outageAt = 0;
+    this.catalog = null;
+    if (!this.suspendedForPause) this.#beginRejoin();
+    this.onState({ reconnecting: !this.suspendedForPause });
+    this.#watchCatalogLoop();
+  }
+
+  // Re-subscribe at the live edge without touching what is on screen. The first new keyframe is placed right
+  // behind the old media, so neither a long gap nor a restarted publisher clock matters.
+  #beginRejoin() {
+    this.#clearRestartTimer();
+    this.#abortTrackRunners();
+    const ranges = [this.videoSb, this.audioSb].flatMap((sb) => sb?.getBufferedRanges() ?? []);
+    this.rejoinFloorSec = Math.max(this.video.currentTime || 0, ...ranges.map(([, end]) => end)) + REJOIN_GAP_SEC;
+    this.rejoinStartedAt = performance.now();
+    this.baseTimeUs = null;
+    this.startedPlayback = false;
+    this.firstFrameAt = 0;
+    this.edgeProbe = null;
+    this.waitingSince = 0;
+    this.activeVideoName = null;
+    this.activeVideoConfig = null;
+    this.activeAudioName = null;
+    this.activeAudioConfig = null;
+  }
+
+  #resetRejoin() {
+    this.rejoinStartedAt = 0;
+    this.rejoinFloorSec = 0;
+    this.edgeProbe = null;
+  }
+
+  #anchorTimeline(firstUs) {
+    this.baseTimeUs = firstUs - Math.round(this.rejoinFloorSec * 1_000_000);
+  }
+
+  #checkInterruption() {
+    if (this.destroyed || !this.isCurrent() || this.failed || this.suspendedForPause || this.outageAt) return;
+    const now = performance.now();
+    if (this.rejoinStartedAt) {
+      if (now - this.rejoinStartedAt > REJOIN_TIMEOUT_MS) {
+        // Nothing playable came back into the old buffers: start over from whatever the catalog says now.
+        this.#resetRejoin();
+        this.onState({ status: "loading", reconnecting: false });
+        if (this.catalog) this.#applyCatalog(this.catalog, true);
+        else this.#clearActiveTracks();
+      }
+      return;
+    }
+    // Packets can stop long before the transport notices. Only worth mentioning once the picture stands still.
+    const time = this.video.currentTime;
+    const frozen = time === this.lastSeenTime;
+    this.lastSeenTime = time;
+    if (
+      frozen &&
+      this.startedPlayback &&
+      !this.video.paused &&
+      !this.player.state.reconnecting &&
+      now - this.lastAppendAt > STALL_NOTICE_MS
+    ) {
+      this.onState({ reconnecting: true });
+    }
+  }
+
+  #noteAppend() {
+    this.lastAppendAt = performance.now();
+    if (!this.firstFrameAt) this.firstFrameAt = this.lastAppendAt;
+    if (this.startedPlayback && this.player.state.reconnecting) this.onState({ reconnecting: false });
+  }
+
+  seekToLive() {
+    const bounds = this.startedPlayback ? this.getCommonBuffered() : null;
+    if (!bounds) return;
+    const rawTarget = bounds.end - this.targetLatencySec;
+    try {
+      this.video.currentTime = Math.min(Math.max(bounds.start, rawTarget), Math.max(bounds.start, bounds.end - 0.05));
+      this.video.playbackRate = 1.0;
+    } catch {
+      // Ignore seek failures
+    }
+  }
+
+  // Back from a hidden tab: audio kept playing untouched, so only jump when real drift built up.
+  onForeground() {
+    if (this.destroyed || !this.isCurrent()) return;
+    if (this.pausedByBrowser) {
+      this.pausedByBrowser = false;
+      if (this.video.paused && !this.userPaused) this.player.jumpToLive();
+      return;
+    }
+    const common = this.startedPlayback && !this.video.paused ? this.getCommonBuffered() : null;
+    if (common && common.end - this.video.currentTime > this.targetLatencySec * 1.85) this.seekToLive();
   }
 
   // C1 fix: synchronously create ALL required SourceBuffers on sourceopen BEFORE any init append!
@@ -1051,6 +1254,7 @@ export class BroadcastMseSession {
     this.#cleanupMediaSource();
 
     const myEpoch = ++this.epochGen;
+    this.#resetRejoin();
     this.failed = false;
     this.topology = { videoMime, audioMime };
     this.baseTimeUs = null;
@@ -1154,6 +1358,7 @@ export class BroadcastMseSession {
       if (this.video.srcObject) this.video.srcObject = null;
       this.video.removeAttribute("src");
       this.video.load();
+      this.video.playbackRate = 1.0;
     } catch {
       // Ignore
     } finally {
@@ -1213,18 +1418,28 @@ export class BroadcastMseSession {
     this.onState({
       status: "error",
       error: err instanceof Error ? err : new Error(String(err)),
+      reconnecting: false,
     });
   }
 
   // H7 + M3 + H1: track explicit user pause intent, ignoring internal teardown pauses and video decode errors.
   onVideoPause() {
-    if (this.destroyed || this.internalPause || this.failed || !this.startedPlayback || this.video.error) return;
-    this.userPaused = true;
+    if (this.destroyed || this.internalPause || this.player.relocating || this.failed || this.video.error) return;
+    if (!this.startedPlayback && !this.rejoinStartedAt) return;
+    // Browsers pause hidden tabs without audible sound to save power; that is not the viewer's choice.
+    if (!this.userPaused && this.player.inBackground && (this.video.muted || !this.hasAudioTrack)) {
+      this.pausedByBrowser = true;
+    } else {
+      this.userPaused = true;
+    }
     this.#schedulePauseSuspend();
   }
 
   onVideoPlay() {
+    if (this.player.relocating) return;
+    const resuming = this.userPaused;
     this.userPaused = false;
+    this.pausedByBrowser = false;
     if (this.player.state.autoplayBlocked) {
       this.onState({ autoplayBlocked: false });
     }
@@ -1234,6 +1449,9 @@ export class BroadcastMseSession {
     }
     if (this.suspendedForPause) {
       this.resumeFromPause();
+    } else if (resuming) {
+      // Resumed by something other than our own controls: skip the media that piled up during the pause.
+      this.seekToLive();
     }
   }
 
@@ -1244,6 +1462,17 @@ export class BroadcastMseSession {
     this.userPaused = false;
     this.suspendedForPause = false;
     this.restartTimestamps = [];
+    if (this.outageAt) {
+      this.onState({ reconnecting: true });
+      return;
+    }
+    if (this.canHold) {
+      this.#beginRejoin();
+      // Keep showing the paused frame instead of playing out what was buffered before the pause.
+      this.video.playbackRate = 0;
+      if (this.catalog) this.#applyCatalog(this.catalog);
+      return;
+    }
     if (this.catalog) {
       this.#applyCatalog(this.catalog, true);
     } else {
@@ -1293,17 +1522,24 @@ export class BroadcastMseSession {
   }
 
   async #watchCatalogLoop() {
+    const broadcast = this.broadcast;
+    const gen = ++this.catalogGen;
+    const isCurrent = () => !this.destroyed && this.isCurrent() && gen === this.catalogGen;
     try {
-      for await (const item of watchCatalog(this.broadcast)) {
-        if (this.destroyed || !this.isCurrent()) return;
+      for await (const item of watchCatalog(broadcast)) {
+        if (!isCurrent()) return;
         this.#applyCatalog(item.value);
       }
     } catch (err) {
-      if (this.destroyed || !this.isCurrent()) return;
-      if (!this.broadcast.closed.peek()) {
-        this.#fail(err);
-      }
+      this.#failUnlessOutage(err, () => isCurrent() && !broadcast.closed.peek());
     }
+  }
+
+  // A dropped connection errors its tracks a moment before the broadcast itself is reported gone.
+  #failUnlessOutage(err, stillRelevant) {
+    window.setTimeout(() => {
+      if (!this.destroyed && !this.outageAt && stillRelevant()) this.#fail(err);
+    }, 1000);
   }
 
   #videoMimeFor(cfg) {
@@ -1380,6 +1616,13 @@ export class BroadcastMseSession {
     const rankedAudio = CatalogAudio.ranked(eligibleAudio);
     const bestAudioEntry = rankedAudio.find(([, cfg]) => this.#isAudioSupported(cfg)) ?? null;
 
+    // A restarting publisher fills its catalog step by step. Keep the held frame until the same kinds of track are back.
+    if (this.rejoinStartedAt) {
+      const videoMissing = this.topology.videoMime && supportedVideo.length === 0;
+      const audioMissing = this.topology.audioMime && !bestAudioEntry;
+      if (videoMissing || audioMissing) return;
+    }
+
     // M8: clear active selections/topology when catalog has unsupported-only or zero playable tracks.
     if (allMetas.length > 0 && supportedVideo.length === 0) {
       this.#clearActiveTracks();
@@ -1391,6 +1634,7 @@ export class BroadcastMseSession {
         audioConfig: null,
         isHdr: false,
         colorLabel: "SDR",
+        reconnecting: false,
       });
       return;
     }
@@ -1449,6 +1693,7 @@ export class BroadcastMseSession {
     this.#clearRestartTimer();
     this.#abortTrackRunners();
     this.#cleanupMediaSource();
+    this.#resetRejoin();
     this.topology = { videoMime: null, audioMime: null };
     this.hasVideoTrack = false;
     this.hasAudioTrack = false;
@@ -1533,6 +1778,8 @@ export class BroadcastMseSession {
   }
 
   selectVideoRendition(manualName) {
+    // Nothing to switch yet during an interruption; the next catalog picks up the new choice.
+    if (this.outageAt || !this.catalog) return;
     const chosen = manualName
       ? this.renditionMetas.find((m) => m.name === manualName)
       : this.renditionMetas[0];
@@ -1630,12 +1877,9 @@ export class BroadcastMseSession {
     const cmafTimingMap = new WeakMap();
 
     const trackName = resolveTrackName(config, renditionName);
-    const delay = {
-      min: Duration.millis(RELAY_DELAY_MIN_MS),
-      max: Duration.millis(RELAY_DELAY_MAX_MS),
-    };
+    const delay = this.player.relayDelay;
     const sub = this.broadcast.track(trackName).subscribe(
-      delaySubscription(delay, { ranges: [{ priority: PRIORITY.video }] })
+      delaySubscription(delay.peek(), { ranges: [{ priority: PRIORITY.video }] })
     );
 
     let consumer;
@@ -1704,7 +1948,7 @@ export class BroadcastMseSession {
           this.#recordVideoKeyframe(f.relPtsUs / 1_000_000);
         }
         this.videoSb.maybePrune(isRunnerValid);
-        if (!this.firstFrameAt) this.firstFrameAt = performance.now();
+        this.#noteAppend();
         this.tickPlayback(false);
       }
     };
@@ -1756,7 +2000,7 @@ export class BroadcastMseSession {
 
         // Establish shared A/V timeline anchor on first video keyframe (for CMAF B-frames, anchor on min(pts, dts) so dts >= 0!)
         if (this.baseTimeUs === null) {
-          this.baseTimeUs = cmafTiming ? Math.min(ptsUs, cmafTiming.dtsUs) : ptsUs;
+          this.#anchorTimeline(cmafTiming ? Math.min(ptsUs, cmafTiming.dtsUs) : ptsUs);
           this.activeAudioRunner?.onAnchorReady();
         } else if (ptsUs < this.baseTimeUs - 500_000) {
           this.#restartFromActiveCatalog(new Error("Video timeline moved before session anchor"));
@@ -1837,7 +2081,7 @@ export class BroadcastMseSession {
       if (/SourceBuffer/i.test(msg)) {
         if (this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(msg))) return;
       }
-      this.#fail(err instanceof Error ? err : new Error(msg));
+      this.#failUnlessOutage(err instanceof Error ? err : new Error(msg), isRunnerValid);
     }
   }
 
@@ -1859,12 +2103,9 @@ export class BroadcastMseSession {
 
     const trackName = resolveTrackName(config, renditionName);
     const warmup = config.warmup ? Duration.millis(config.warmup) : Duration.ZERO;
-    const delay = {
-      min: Duration.millis(RELAY_DELAY_MIN_MS),
-      max: Duration.millis(RELAY_DELAY_MAX_MS),
-    };
+    const delay = this.player.relayDelay;
     const sub = this.broadcast.track(trackName).subscribe(
-      delaySubscription(delay, { ranges: [{ priority: PRIORITY.audio }] })
+      delaySubscription(delay.peek(), { ranges: [{ priority: PRIORITY.audio }] })
     );
 
     let consumer;
@@ -1952,7 +2193,7 @@ export class BroadcastMseSession {
       if (!isRunnerValid()) return;
       this.audioFramesAppended += samples.length;
       this.audioSb.maybePrune(isRunnerValid);
-      if (!this.firstFrameAt) this.firstFrameAt = performance.now();
+      this.#noteAppend();
       this.tickPlayback(false);
     };
 
@@ -2101,7 +2342,7 @@ export class BroadcastMseSession {
 
         if (this.baseTimeUs === null) {
           if (!this.hasVideoTrack) {
-            this.baseTimeUs = ptsUs;
+            this.#anchorTimeline(ptsUs);
           } else {
             runner.pendingBeforeAnchor.push({ payload: frame.payload, ptsUs, frameDurUs });
             if (runner.pendingBeforeAnchor.length > 100) {
@@ -2121,7 +2362,7 @@ export class BroadcastMseSession {
       if (/below the previous group start|rewind|backwards|SourceBuffer/i.test(msg)) {
         if (this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(msg))) return;
       }
-      this.#fail(err instanceof Error ? err : new Error(msg));
+      this.#failUnlessOutage(err instanceof Error ? err : new Error(msg), isRunnerValid);
     } finally {
       if (this.activeAudioRunner === runner) {
         this.activeAudioRunner = null;
@@ -2152,22 +2393,25 @@ export class BroadcastMseSession {
     const common = this.getCommonBuffered();
     if (!common) return;
 
-    const bufferedSpan = common.end - common.start;
-
-    // 1. Initial start: wait until we have a comfortable startup buffer (~0.35s) or 1.2s elapsed
+    // 1. Start (or rejoin): wait for ~0.35s of buffer and for the join burst to finish, so that the chosen start
+    // position really is the target distance from the live edge. Never wait longer than 1.2s.
     if (!this.startedPlayback) {
-      const ready = bufferedSpan >= 0.35 || (this.firstFrameAt > 0 && performance.now() - this.firstFrameAt > 1200);
+      if (common.start < this.rejoinFloorSec - 0.1) return;
+      const now = performance.now();
+      const probe = this.edgeProbe;
+      let edgeSettled = false;
+      if (!probe || now - probe.at >= 150) {
+        edgeSettled = Boolean(probe) && common.end - probe.end < ((now - probe.at) / 1000) * 1.5 + 0.1;
+        this.edgeProbe = { at: now, end: common.end };
+      }
+      const ready =
+        (common.end - common.start >= 0.35 && edgeSettled) || (this.firstFrameAt > 0 && now - this.firstFrameAt > 1200);
       if (!ready) return;
 
+      this.#resetRejoin();
       this.startedPlayback = true;
-      const rawStart = common.end - this.targetLatencySec;
-      const startPos = Math.min(Math.max(common.start, rawStart), Math.max(common.start, common.end - 0.05));
-      try {
-        this.video.currentTime = startPos;
-      } catch {
-        // Ignore
-      }
-      this.onState({ status: "live", error: null });
+      this.seekToLive();
+      this.onState({ status: "live", error: null, reconnecting: false });
       // M3: respect explicit user pause across MediaSource rebuilds
       if (!this.userPaused) {
         this.#attemptPlay();
@@ -2215,24 +2459,18 @@ export class BroadcastMseSession {
       }
     }
 
-    // 3. Gentle live-edge pacing (native 1.0x inside healthy band, 1.04x gentle catch-up, clamped seek if >4s behind)
+    // 3. Gentle live-edge pacing around the target: 4% faster when behind, 4% slower when the buffer runs thin.
+    // Far behind it seeks, but a background tab keeps its audio unbroken for longer and catches up on return.
     const latency = common.end - ct;
-    if (latency > this.targetLatencySec + 3.0) {
-      const target = Math.min(
-        Math.max(common.start, common.end - this.targetLatencySec),
-        Math.max(common.start, common.end - 0.05)
-      );
-      try {
-        this.video.currentTime = target;
-        this.video.playbackRate = 1.0;
-      } catch {
-        // Ignore
-      }
-    } else if (latency > this.targetLatencySec + 0.85) {
-      if (this.video.playbackRate !== 1.04) {
-        this.video.playbackRate = 1.04;
-      }
-    } else if (latency <= this.targetLatencySec + 0.25 && this.video.playbackRate !== 1.0) {
+    const target = this.targetLatencySec;
+    const rate = this.video.playbackRate;
+    if (latency > target + (this.player.inBackground ? 10 : Math.max(1.5, target * 3))) {
+      this.seekToLive();
+    } else if (latency > target * 1.85) {
+      if (rate !== 1.04) this.video.playbackRate = 1.04;
+    } else if (latency < target * 0.5) {
+      if (rate !== 0.96) this.video.playbackRate = 0.96;
+    } else if (rate > 1 ? latency <= target * 1.25 : rate < 1 && latency >= target * 0.9) {
       this.video.playbackRate = 1.0;
     }
   }
