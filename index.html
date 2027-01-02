@@ -107,7 +107,7 @@
       }
 
       .player--chrome .room-switcher,
-      .room-switcher:focus-within {
+      .room-switcher:has(:focus-visible) {
         opacity: 1;
         pointer-events: auto;
       }
@@ -206,7 +206,7 @@
       }
 
       .player--chrome .controls-bar,
-      .controls-bar:focus-within {
+      .controls-bar:has(:focus-visible) {
         opacity: 1;
         pointer-events: auto;
       }
@@ -701,7 +701,7 @@
               aria-haspopup="menu"
               hidden
             >
-              <span id="quality-btn-label">Auto</span>
+              <span id="quality-btn-label">Highest</span>
             </button>
 
             <button id="pip-btn" class="ctrl-btn" type="button" aria-label="Picture in Picture" hidden>
@@ -739,15 +739,55 @@
       </div>
     </main>
 
+    <script>
+      // M12: minimal inline polyfills for Promise.withResolvers & AbortSignal.any (Safari 17.1-17.3 / Firefox 121-123)
+      // so the MoQ transport module loads cleanly on all MSE/ManagedMediaSource-capable browsers.
+      if (typeof Promise.withResolvers !== "function") {
+        Promise.withResolvers = function () {
+          let resolve, reject;
+          const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+          });
+          return { promise, resolve, reject };
+        };
+      }
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any !== "function") {
+        // L1: remove listeners from ALL participating signals as soon as the first one aborts.
+        AbortSignal.any = function (signals) {
+          const ctrl = new AbortController();
+          const list = Array.from(signals || []).filter(Boolean);
+          const cleanups = [];
+          const cleanupAll = () => {
+            for (const fn of cleanups) fn();
+            cleanups.length = 0;
+          };
+          for (const s of list) {
+            if (s.aborted) {
+              cleanupAll();
+              ctrl.abort(s.reason);
+              return ctrl.signal;
+            }
+            const onAbort = () => {
+              cleanupAll();
+              ctrl.abort(s.reason);
+            };
+            s.addEventListener("abort", onAbort, { once: true });
+            cleanups.push(() => s.removeEventListener("abort", onAbort));
+          }
+          return ctrl.signal;
+        };
+      }
+    </script>
     <script type="module">
       import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js";
 
-      // Conditional polyfills for browsers lacking native Popover or Invoker Commands support.
+      // Conditional polyfills for browsers lacking native Popover or Invoker Commands support (L11: pinned versions).
       if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
-        import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+        import("https://unpkg.com/@oddbird/popover-polyfill@0.7.3/dist/popover.min.js").catch(() => {});
       }
       if (!("commandForElement" in HTMLButtonElement.prototype)) {
-        import("https://esm.run/invokers-polyfill").catch(() => {});
+        import("https://esm.run/invokers-polyfill@1.0.5").catch(() => {});
       }
 
       const RELAY_URL = "https://relay.moqqing.com/movie";
@@ -909,16 +949,57 @@
         }, 2500);
       }
 
-      playerEl.addEventListener("pointermove", showChrome);
+      playerEl.addEventListener("pointermove", (ev) => {
+        if (ev.pointerType !== "touch") showChrome();
+      });
       playerEl.addEventListener("pointerdown", showChrome);
-      playerEl.addEventListener("pointerleave", () => {
-        if (!video.paused && !isQualityOpen()) {
+      // L3: only hide immediately on hover-capable mouse leave; touch fires pointerleave on finger-up.
+      playerEl.addEventListener("pointerleave", (ev) => {
+        if (ev.pointerType === "mouse" && !video.paused && !isQualityOpen()) {
           playerEl.classList.remove("player--chrome");
         }
       });
       qualityMenu.addEventListener("toggle", () => {
+        const open = isQualityOpen();
         showChrome();
-        qualityBtn.setAttribute("aria-expanded", String(isQualityOpen()));
+        qualityBtn.setAttribute("aria-expanded", String(open));
+        if (open) {
+          const active = qualityList.querySelector('[aria-checked="true"]') || qualityList.querySelector(".quality-row");
+          active?.focus();
+        }
+      });
+
+      // L4: WAI-ARIA menu keyboard navigation inside quality menu (prevents ArrowUp/Down changing volume).
+      qualityMenu.addEventListener("keydown", (ev) => {
+        const rows = Array.from(qualityList.querySelectorAll(".quality-row"));
+        if (rows.length === 0) return;
+        const idx = rows.indexOf(document.activeElement);
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          rows[(idx + 1 + rows.length) % rows.length].focus();
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          rows[(idx - 1 + rows.length) % rows.length].focus();
+        } else if (ev.key === "Home") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          rows[0].focus();
+        } else if (ev.key === "End") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          rows[rows.length - 1].focus();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          try {
+            qualityMenu.hidePopover?.();
+          } catch {
+            // Ignore
+          }
+          qualityBtn.focus();
+        }
       });
 
       // Instantiate native MSE MoQ player
@@ -931,9 +1012,12 @@
       // Expose cleanly for live debugging
       window.__moqPlayer = player;
 
+      let lastQualityRenderKey = "";
+
       function renderQualityMenu(state) {
         const renditions = state.renditions || [];
         if (renditions.length === 0) {
+          lastQualityRenderKey = "";
           qualityBtn.hidden = true;
           qualityList.replaceChildren();
           return;
@@ -945,15 +1029,25 @@
         qualityBtnLabel.textContent = manual
           ? active?.shortLabel || manual
           : active
-            ? `Auto (${active.shortLabel})`
-            : "Auto";
+            ? `Highest (${active.shortLabel})`
+            : "Highest";
+
+        // L2: skip DOM rebuild when quality rows did not change, and preserve keyboard focus if they did.
+        const renderKey = `${manual || ""}|${active?.name || ""}|${renditions.map((r) => `${r.name}:${r.title}:${r.subtitle}`).join(",")}`;
+        if (renderKey === lastQualityRenderKey) return;
+        lastQualityRenderKey = renderKey;
+
+        const focusedRendition = qualityMenu.contains(document.activeElement)
+          ? document.activeElement?.dataset?.rendition ?? null
+          : null;
 
         const items = [];
 
-        const makeRow = (titleText, subText, checked, onPick) => {
+        const makeRow = (idKey, titleText, subText, checked, onPick) => {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "quality-row";
+          btn.dataset.rendition = idKey;
           btn.setAttribute("role", "menuitemradio");
           btn.setAttribute("aria-checked", String(checked));
 
@@ -988,8 +1082,9 @@
 
         items.push(
           makeRow(
-            "Auto",
-            active ? `auto · currently ${active.shortLabel}` : "best available",
+            "__highest__",
+            "Highest",
+            active ? `highest available · currently ${active.shortLabel}` : "highest available",
             !manual,
             () => player.setManualRendition(null)
           )
@@ -998,6 +1093,7 @@
         for (const meta of renditions) {
           items.push(
             makeRow(
+              meta.name,
               meta.title,
               meta.subtitle,
               manual === meta.name,
@@ -1007,6 +1103,12 @@
         }
 
         qualityList.replaceChildren(...items);
+
+        if (focusedRendition !== null && isQualityOpen()) {
+          const restored = qualityList.querySelector(`[data-rendition="${CSS.escape(focusedRendition)}"]`)
+            || qualityList.querySelector(".quality-row");
+          restored?.focus();
+        }
       }
 
       function renderPlayerState(state) {
@@ -1030,7 +1132,15 @@
           setStatus(true, "No host is live right now", offlineDetail(room));
         } else if (state.status === "live") {
           setStatus(false, "", "");
-          unmuteBtn.hidden = !(state.autoplayMuted && video.muted);
+          if (state.autoplayBlocked) {
+            unmuteBtn.textContent = "Click to start playback";
+            unmuteBtn.hidden = false;
+          } else if (state.autoplayMuted && video.muted) {
+            unmuteBtn.textContent = "Click anywhere to unmute";
+            unmuteBtn.hidden = false;
+          } else {
+            unmuteBtn.hidden = true;
+          }
         } else {
           unmuteBtn.hidden = true;
           setStatus(false, "", "");
@@ -1041,11 +1151,22 @@
         renderPlayerState(ev.detail);
       });
 
-      // Unmute flow when browser blocked unmuted autoplay
-      function tryUnmuteFromGesture() {
-        if (!player.state.autoplayMuted || !video.muted) return;
+      // L6: single shared unmute path so click, button, slider, and keyboard all clear autoplayMuted consistently.
+      function setUnmutedVolume(nextVol = null) {
         video.muted = false;
-        if (video.volume === 0) video.volume = lastNonZeroVolume || 1;
+        if (nextVol !== null) {
+          video.volume = Math.max(0, Math.min(1, nextVol));
+        } else if (video.volume === 0) {
+          video.volume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 1;
+        }
+        if (video.volume > 0) {
+          lastNonZeroVolume = video.volume;
+          try {
+            localStorage.setItem(VOLUME_KEY, String(video.volume));
+          } catch {
+            // Ignore
+          }
+        }
         unmuteBtn.hidden = true;
         player.state.autoplayMuted = false;
         syncVolumeUI();
@@ -1053,19 +1174,75 @@
 
       unmuteBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        tryUnmuteFromGesture();
+        if (player.state.autoplayBlocked) {
+          setUnmutedVolume();
+          player.jumpToLive();
+        } else {
+          setUnmutedVolume();
+        }
       });
 
-      // Video click / double-click
-      video.addEventListener("click", () => {
-        if (player.state.autoplayMuted && video.muted) {
-          tryUnmuteFromGesture();
+      // L3 + L5: separate touch chrome reveal from play/pause, and disambiguate even slow dblclick fullscreen.
+      let lastVideoPointerType = "mouse";
+      let clickDelayTimer = null;
+      let chromeWasVisibleOnDown = true;
+      let lastSingleToggleAt = 0;
+      let preSingleTogglePaused = null;
+
+      video.addEventListener("pointerdown", (ev) => {
+        lastVideoPointerType = ev.pointerType || "mouse";
+        chromeWasVisibleOnDown = playerEl.classList.contains("player--chrome");
+      });
+
+      video.addEventListener("click", (ev) => {
+        if (player.state.autoplayBlocked) {
+          setUnmutedVolume();
+          player.jumpToLive();
           return;
         }
-        togglePlayPause();
+        if (player.state.autoplayMuted && video.muted) {
+          setUnmutedVolume();
+          return;
+        }
+        if (lastVideoPointerType === "touch" && !chromeWasVisibleOnDown) {
+          showChrome();
+          return;
+        }
+        if (clickDelayTimer) {
+          window.clearTimeout(clickDelayTimer);
+          clickDelayTimer = null;
+          return;
+        }
+        // L1: on the 2nd click of a slow double-click, don't start a new toggle timer or erase restore state.
+        if (ev.detail >= 2) {
+          return;
+        }
+        if (ev.detail === 1) {
+          preSingleTogglePaused = null;
+        }
+        const wasPaused = video.paused;
+        clickDelayTimer = window.setTimeout(() => {
+          clickDelayTimer = null;
+          preSingleTogglePaused = wasPaused;
+          lastSingleToggleAt = performance.now();
+          togglePlayPause();
+        }, 300);
       });
 
       video.addEventListener("dblclick", () => {
+        if (clickDelayTimer) {
+          window.clearTimeout(clickDelayTimer);
+          clickDelayTimer = null;
+        }
+        if (preSingleTogglePaused !== null && performance.now() - lastSingleToggleAt < 650) {
+          // L1 + L3: restore previous play/pause state even if click #2 arrived after the single-click timer.
+          if (preSingleTogglePaused && !video.paused) {
+            video.pause();
+          } else if (!preSingleTogglePaused && video.paused) {
+            video.play().catch(() => {});
+          }
+          preSingleTogglePaused = null;
+        }
         toggleFullscreen();
       });
 
@@ -1080,15 +1257,12 @@
 
       function toggleMute() {
         if (video.muted || video.volume === 0) {
-          video.muted = false;
-          video.volume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 1;
-          unmuteBtn.hidden = true;
-          player.state.autoplayMuted = false;
+          setUnmutedVolume();
         } else {
           lastNonZeroVolume = video.volume;
           video.muted = true;
+          syncVolumeUI();
         }
-        syncVolumeUI();
       }
 
       function toggleFullscreen() {
@@ -1108,19 +1282,18 @@
 
       volumeSlider.addEventListener("input", () => {
         const val = Number(volumeSlider.value) / 100;
-        video.volume = val;
-        video.muted = val === 0;
         if (val > 0) {
-          lastNonZeroVolume = val;
-          unmuteBtn.hidden = true;
-          player.state.autoplayMuted = false;
+          setUnmutedVolume(val);
+        } else {
+          video.volume = 0;
+          video.muted = true;
+          try {
+            localStorage.setItem(VOLUME_KEY, "0");
+          } catch {
+            // Ignore
+          }
+          syncVolumeUI();
         }
-        try {
-          localStorage.setItem(VOLUME_KEY, String(val));
-        } catch {
-          // Ignore
-        }
-        syncVolumeUI();
       });
 
       // Picture-in-Picture
@@ -1181,15 +1354,19 @@
 
       window.setInterval(updateStatsHud, 500);
 
-      // Keyboard shortcuts (ignore when typing or inside range slider)
+      // Keyboard shortcuts (ignore when typing, inside range slider, or while quality menu is open)
       window.addEventListener("keydown", (ev) => {
         if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        if (isQualityOpen() || (ev.target instanceof Node && qualityMenu.contains(ev.target))) return;
         const tag = ev.target?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         switch (ev.key.toLowerCase()) {
           case " ":
-          case "k":
             if (tag === "BUTTON") return;
+            ev.preventDefault();
+            togglePlayPause();
+            break;
+          case "k":
             ev.preventDefault();
             togglePlayPause();
             break;
@@ -1213,17 +1390,25 @@
             break;
           case "arrowup":
             ev.preventDefault();
-            video.muted = false;
-            video.volume = Math.min(1, Math.round((video.volume + 0.05) * 20) / 20);
-            lastNonZeroVolume = video.volume;
-            syncVolumeUI();
+            setUnmutedVolume(Math.min(1, Math.round((video.volume + 0.05) * 20) / 20));
             break;
-          case "arrowdown":
+          case "arrowdown": {
             ev.preventDefault();
-            video.volume = Math.max(0, Math.round((video.volume - 0.05) * 20) / 20);
-            if (video.volume === 0) video.muted = true;
+            const nextVol = Math.max(0, Math.round((video.volume - 0.05) * 20) / 20);
+            video.volume = nextVol;
+            if (nextVol === 0) {
+              video.muted = true;
+            } else {
+              lastNonZeroVolume = nextVol;
+            }
+            try {
+              localStorage.setItem(VOLUME_KEY, String(nextVol));
+            } catch {
+              // Ignore
+            }
             syncVolumeUI();
             break;
+          }
         }
       });
 
@@ -1235,6 +1420,7 @@
         syncPlayUI();
         playerEl.classList.add("player--chrome");
       });
+      video.addEventListener("emptied", syncPlayUI);
       video.addEventListener("volumechange", syncVolumeUI);
       document.addEventListener("fullscreenchange", syncFullscreenUI);
       document.addEventListener("webkitfullscreenchange", syncFullscreenUI);
@@ -1243,8 +1429,12 @@
       syncPlayUI();
       syncFullscreenUI();
 
-      // Start native player
-      player.start();
+      // M12: catch any unexpected synchronous startup failure so presence & room discovery still initialize.
+      try {
+        player.start();
+      } catch (err) {
+        setStatus(true, "Playback error", err?.message || "Failed to start player.");
+      }
 
       // Live per-room viewer count via Cloudflare Durable Object WebSocket
       let reconnectPresenceRoom = () => {};
@@ -1373,6 +1563,8 @@
             return;
           }
 
+          const hadFocus = roomSwitcher.contains(document.activeElement);
+          let activeBtn = null;
           roomSwitcher.replaceChildren(
             ...liveRooms.map((name) => {
               const btn = document.createElement("button");
@@ -1389,10 +1581,14 @@
                 ev.stopPropagation();
                 switchRoom(name, true);
               });
+              if (name === room) activeBtn = btn;
               return btn;
             })
           );
           roomSwitcher.hidden = false;
+          if (hadFocus && activeBtn) {
+            activeBtn.focus({ preventScroll: true });
+          }
         }
 
         function switchRoom(nextRoom, manual = false) {
@@ -1407,7 +1603,7 @@
             else nextUrl.searchParams.set("room", room);
             window.history.replaceState(null, "", nextUrl);
           }
-          player.setBroadcast(broadcastName);
+          player.setBroadcast(broadcastName, { preservePause: !manual });
           reconnectPresenceRoom();
           renderRoomSwitcher(currentLiveRooms);
         }

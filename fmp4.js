@@ -1,5 +1,5 @@
-// Spec-compliant ISO-BMFF / fMP4 init + media segment builder for MSE playback.
-// Supports AV1 (8-bit & 10-bit HDR), HEVC, H.264, AAC, and Opus.
+// Spec-compliant ISO-BMFF / fMP4 init + media segment builder & CMAF/bitstream parser for MSE.
+// Supports AV1 (8-bit & 10-bit SDR/HDR10/HLG), HEVC (8/10-bit HVCC & Annex-B), H.264, AAC, and Opus.
 
 const TEXT_ENCODER = new TextEncoder();
 
@@ -89,18 +89,119 @@ export function hexToBytes(input) {
   return out;
 }
 
-// Parse coded dimensions from an av1C record's embedded AV1 Sequence Header OBU (AV1 spec §5.5.1).
-export function parseAv1Dimensions(description) {
-  const bytes = hexToBytes(description);
-  if (!bytes || bytes.length < 6 || bytes[0] !== 0x81) return null;
-  return parseAv1SequenceHeaderDimensions(bytes.subarray(4));
+class BitReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.bitPos = 0;
+    this.totalBits = bytes.byteLength * 8;
+  }
+
+  readBits(n) {
+    if (n === 0) return 0;
+    if (this.bitPos + n > this.totalBits) throw new RangeError("BitReader truncated");
+    let v = 0;
+    for (let i = 0; i < n; i++) {
+      const byteIdx = this.bitPos >> 3;
+      const bitIdx = 7 - (this.bitPos & 7);
+      v = v * 2 + ((this.bytes[byteIdx] >> bitIdx) & 1);
+      this.bitPos++;
+    }
+    return v;
+  }
+
+  skipBits(n) {
+    if (this.bitPos + n > this.totalBits) throw new RangeError("BitReader truncated");
+    this.bitPos += n;
+  }
+
+  readUe() {
+    let zeros = 0;
+    while (this.readBits(1) === 0) {
+      zeros++;
+      if (zeros > 31) throw new RangeError("Invalid Exp-Golomb code");
+    }
+    if (zeros === 0) return 0;
+    return (2 ** zeros) - 1 + this.readBits(zeros);
+  }
+
+  readSe() {
+    const u = this.readUe();
+    return (u & 1) ? (u + 1) / 2 : -(u / 2);
+  }
+
+  skipUvlc() {
+    let zeros = 0;
+    while (this.readBits(1) === 0) {
+      zeros++;
+      if (zeros >= 32) return;
+    }
+    if (zeros > 0) this.skipBits(zeros);
+  }
 }
 
-function parseAv1SequenceHeaderDimensions(obuStream) {
+function removeEmulationPreventionBytes(nalu, headerBytes) {
+  const out = [];
+  for (let i = headerBytes; i < nalu.length; i++) {
+    if (i >= headerBytes + 2 && nalu[i] === 0x03 && nalu[i - 1] === 0x00 && nalu[i - 2] === 0x00) {
+      continue;
+    }
+    out.push(nalu[i]);
+  }
+  return new Uint8Array(out);
+}
+
+// ---------- AV1 Sequence Header & Codec String Parsing (AV1 spec §5.5.1–§5.5.2) ----------
+
+export function mergeColorMetadata(...sources) {
+  const out = {};
+  for (const src of sources) {
+    if (!src) continue;
+    if (out.primaries === undefined && src.primaries !== undefined && src.primaries !== 2) {
+      out.primaries = src.primaries;
+    }
+    if (out.transfer === undefined && src.transfer !== undefined && src.transfer !== 2) {
+      out.transfer = src.transfer;
+    }
+    if (out.matrix === undefined && src.matrix !== undefined && src.matrix !== 2) {
+      out.matrix = src.matrix;
+    }
+    if (out.range === undefined && (src.range === "full" || src.range === "limited")) {
+      out.range = src.range;
+    }
+    if (out.mastering === undefined && src.mastering) {
+      out.mastering = src.mastering;
+    }
+    if (out.contentLight === undefined && src.contentLight) {
+      out.contentLight = src.contentLight;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function parseAv1CodecStringColor(codec) {
+  // Extended AV1 codec string: av01.P.LLT.DD[.M[.CCC[.CP[.TC[.MC[.F]]]]]]
+  const parts = String(codec || "").split(".");
+  if (parts[0] !== "av01" || parts.length < 9) return null;
+  const primaries = Number.parseInt(parts[6], 10);
+  const transfer = Number.parseInt(parts[7], 10);
+  const matrix = Number.parseInt(parts[8], 10);
+  if (!Number.isFinite(primaries) || !Number.isFinite(transfer) || !Number.isFinite(matrix)) {
+    return null;
+  }
+  const rangeBit = parts.length >= 10 ? Number.parseInt(parts[9], 10) : NaN;
+  const out = { primaries, transfer, matrix };
+  if (rangeBit === 1) out.range = "full";
+  else if (rangeBit === 0) out.range = "limited";
+  return out;
+}
+
+export function parseAv1SequenceHeader(obuStream) {
+  if (!obuStream || obuStream.byteLength < 4) return null;
   let pos = 0;
   while (pos < obuStream.length) {
+    const start = pos;
     const hdr = obuStream[pos++];
-    if (hdr & 0x80) return null; // forbidden bit
+    if (hdr & 0x80) return null;
     const obuType = (hdr >> 3) & 0x0f;
     const hasExtension = (hdr >> 2) & 1;
     const hasSize = (hdr >> 1) & 1;
@@ -127,72 +228,158 @@ function parseAv1SequenceHeaderDimensions(obuStream) {
     }
 
     if (obuType === 1 && pos + obuSize <= obuStream.length) {
+      const rawObu = obuStream.subarray(start, pos + obuSize);
       const payload = obuStream.subarray(pos, pos + obuSize);
-      let bitPos = 0;
-      const totalBits = payload.length * 8;
-      const readBits = (n) => {
-        if (bitPos + n > totalBits) throw new RangeError("truncated");
-        let v = 0;
-        for (let i = 0; i < n; i++) {
-          const byteIdx = bitPos >> 3;
-          const bitIdx = 7 - (bitPos & 7);
-          v = v * 2 + ((payload[byteIdx] >> bitIdx) & 1);
-          bitPos++;
-        }
-        return v;
-      };
-      const skipUvlc = () => {
-        let leadingZeros = 0;
-        while (readBits(1) === 0) {
-          leadingZeros++;
-          if (leadingZeros >= 32) return;
-        }
-        if (leadingZeros > 0) readBits(leadingZeros);
-      };
-
+      const br = new BitReader(payload);
       try {
-        readBits(3); // seq_profile
-        readBits(1); // still_picture
-        const reducedStillPicture = readBits(1);
+        const seqProfile = br.readBits(3);
+        br.readBits(1); // still_picture
+        const reducedStillPicture = br.readBits(1);
+        let seqLevelIdx0 = 0;
+        let seqTier0 = 0;
         if (reducedStillPicture) {
-          readBits(5); // seq_level_idx[0]
+          seqLevelIdx0 = br.readBits(5);
         } else {
-          const timingInfoPresent = readBits(1);
+          const timingInfoPresent = br.readBits(1);
           let decoderModelInfoPresent = 0;
           let bufferDelayLen = 0;
           if (timingInfoPresent) {
-            readBits(32); // num_units_in_display_tick
-            readBits(32); // time_scale
-            if (readBits(1)) skipUvlc(); // equal_picture_interval
-            decoderModelInfoPresent = readBits(1);
+            br.skipBits(64); // num_units_in_display_tick + time_scale
+            if (br.readBits(1)) br.skipUvlc(); // equal_picture_interval
+            decoderModelInfoPresent = br.readBits(1);
             if (decoderModelInfoPresent) {
-              bufferDelayLen = readBits(5) + 1;
-              readBits(32); // num_units_in_decoding_tick
-              readBits(5); // buffer_removal_time_length_minus_1
-              readBits(5); // frame_presentation_time_length_minus_1
+              bufferDelayLen = br.readBits(5) + 1;
+              br.skipBits(42); // num_units_in_decoding_tick(32) + buffer_removal(5) + frame_presentation(5)
             }
           }
-          const initialDisplayDelayPresent = readBits(1);
-          const operatingPointsCnt = readBits(5) + 1;
+          const initialDisplayDelayPresent = br.readBits(1);
+          const operatingPointsCnt = br.readBits(5) + 1;
           for (let i = 0; i < operatingPointsCnt; i++) {
-            readBits(12); // operating_point_idc
-            const seqLevelIdx = readBits(5);
-            if (seqLevelIdx > 7) readBits(1); // seq_tier
-            if (decoderModelInfoPresent && readBits(1)) {
-              readBits(bufferDelayLen); // decoder_buffer_delay
-              readBits(bufferDelayLen); // encoder_buffer_delay
-              readBits(1); // low_delay_mode_flag
+            br.skipBits(12); // operating_point_idc
+            const lvl = br.readBits(5);
+            const tier = lvl > 7 ? br.readBits(1) : 0;
+            if (i === 0) {
+              seqLevelIdx0 = lvl;
+              seqTier0 = tier;
             }
-            if (initialDisplayDelayPresent && readBits(1)) {
-              readBits(4); // initial_display_delay_minus_1
+            if (decoderModelInfoPresent && br.readBits(1)) {
+              br.skipBits(bufferDelayLen * 2 + 1);
+            }
+            if (initialDisplayDelayPresent && br.readBits(1)) {
+              br.skipBits(4);
             }
           }
         }
-        const widthBits = readBits(4) + 1;
-        const heightBits = readBits(4) + 1;
-        const width = readBits(widthBits) + 1;
-        const height = readBits(heightBits) + 1;
-        if (width > 0 && height > 0) return { width, height };
+
+        const widthBits = br.readBits(4) + 1;
+        const heightBits = br.readBits(4) + 1;
+        const width = br.readBits(widthBits) + 1;
+        const height = br.readBits(heightBits) + 1;
+        if (width <= 0 || height <= 0) return null;
+
+        // Parse remaining sequence header fields up to color_config()
+        let highBitdepth = 0;
+        let twelveBit = 0;
+        let monochrome = 0;
+        let subsamplingX = 1;
+        let subsamplingY = 1;
+        let chromaSamplePosition = 0;
+        let color = null;
+
+        try {
+          if (!reducedStillPicture) {
+            const frameIdNumbersPresent = br.readBits(1);
+            if (frameIdNumbersPresent) br.skipBits(7);
+          }
+          br.skipBits(3); // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter
+          if (!reducedStillPicture) {
+            br.skipBits(4); // interintra, masked, warped, dual_filter
+            const enableOrderHint = br.readBits(1);
+            if (enableOrderHint) br.skipBits(2);
+            const seqChooseSct = br.readBits(1);
+            const seqForceSct = seqChooseSct ? 2 : br.readBits(1);
+            if (seqForceSct > 0) {
+              const seqChooseImv = br.readBits(1);
+              if (!seqChooseImv) br.skipBits(1);
+            }
+            if (enableOrderHint) br.skipBits(3);
+          }
+          br.skipBits(3); // enable_superres, enable_cdef, enable_restoration
+
+          // color_config()
+          highBitdepth = br.readBits(1);
+          let bitDepth = highBitdepth ? 10 : 8;
+          if (seqProfile === 2 && highBitdepth) {
+            twelveBit = br.readBits(1);
+            bitDepth = twelveBit ? 12 : 10;
+          }
+          monochrome = seqProfile === 1 ? 0 : br.readBits(1);
+          const colorDescPresent = br.readBits(1);
+          let primaries = 2;
+          let transfer = 2;
+          let matrix = 2;
+          if (colorDescPresent) {
+            primaries = br.readBits(8);
+            transfer = br.readBits(8);
+            matrix = br.readBits(8);
+          }
+          let fullRange = 0;
+          if (monochrome) {
+            fullRange = br.readBits(1);
+            subsamplingX = 1;
+            subsamplingY = 1;
+            chromaSamplePosition = 0;
+          } else if (primaries === 1 && transfer === 13 && matrix === 0) {
+            fullRange = 1;
+            subsamplingX = 0;
+            subsamplingY = 0;
+            chromaSamplePosition = 0;
+          } else {
+            fullRange = br.readBits(1);
+            if (seqProfile === 0) {
+              subsamplingX = 1;
+              subsamplingY = 1;
+            } else if (seqProfile === 1) {
+              subsamplingX = 0;
+              subsamplingY = 0;
+            } else if (bitDepth === 12) {
+              subsamplingX = br.readBits(1);
+              subsamplingY = subsamplingX ? br.readBits(1) : 0;
+            } else {
+              subsamplingX = 1;
+              subsamplingY = 0;
+            }
+            if (subsamplingX && subsamplingY) {
+              chromaSamplePosition = br.readBits(2);
+            }
+          }
+          if (colorDescPresent) {
+            color = {
+              primaries,
+              transfer,
+              matrix,
+              range: fullRange ? "full" : "limited",
+            };
+          }
+        } catch {
+          // Keep parsed dimensions/profile/level even if trailing bits were truncated
+        }
+
+        return {
+          rawObu,
+          seqProfile,
+          seqLevelIdx0,
+          seqTier0,
+          width,
+          height,
+          highBitdepth,
+          twelveBit,
+          monochrome,
+          subsamplingX,
+          subsamplingY,
+          chromaSamplePosition,
+          color,
+        };
       } catch {
         return null;
       }
@@ -202,8 +389,14 @@ function parseAv1SequenceHeaderDimensions(obuStream) {
   return null;
 }
 
-// Strip OBU_TEMPORAL_DELIMITER (type 2) and OBU_PADDING (type 15) from an AV1 sample
-// per AV1-ISOBMFF §2.4 ("Samples MUST NOT contain temporal delimiter OBUs").
+export function parseAv1Dimensions(description) {
+  const bytes = hexToBytes(description);
+  if (!bytes || bytes.length < 6 || bytes[0] !== 0x81) return null;
+  const info = parseAv1SequenceHeader(bytes.subarray(4));
+  return info ? { width: info.width, height: info.height } : null;
+}
+
+// Strip OBU_TEMPORAL_DELIMITER (type 2) and OBU_PADDING (type 15) per AV1-ISOBMFF §2.4.
 export function sanitizeAv1Sample(payload) {
   let pos = 0;
   let needsStrip = false;
@@ -212,7 +405,7 @@ export function sanitizeAv1Sample(payload) {
   while (pos < payload.length) {
     const start = pos;
     const hdr = payload[pos++];
-    if (hdr & 0x80) return payload; // malformed; leave untouched
+    if (hdr & 0x80) return payload;
     const obuType = (hdr >> 3) & 0x0f;
     const hasExtension = (hdr >> 2) & 1;
     const hasSize = (hdr >> 1) & 1;
@@ -252,73 +445,261 @@ export function sanitizeAv1Sample(payload) {
   return concatBytes(spans);
 }
 
-// Extract Sequence Header OBU from an AV1 frame to build a fallback av1C if catalog omits description.
+// Build spec-exact av1C from Sequence Header OBU (preferred) with validated codec-string fallback.
 export function buildFallbackAv1C(codec, firstFrame) {
+  const seq = firstFrame ? parseAv1SequenceHeader(firstFrame) : null;
   const parts = String(codec || "").split(".");
-  const profile = Number.parseInt(parts[1] ?? "0", 10) || 0;
-  const levelTier = parts[2] ?? "08M";
-  const level = Number.parseInt(levelTier.slice(0, 2), 10) || 8;
-  const tier = levelTier.endsWith("H") ? 1 : 0;
-  const bitDepth = Number.parseInt(parts[3] ?? "08", 10) || 8;
-  const highBitdepth = bitDepth >= 10 ? 1 : 0;
-  const twelveBit = bitDepth >= 12 ? 1 : 0;
 
-  let seqObu = new Uint8Array(0);
-  if (firstFrame) {
-    let pos = 0;
-    while (pos < firstFrame.length) {
-      const start = pos;
-      const hdr = firstFrame[pos++];
-      if (hdr & 0x80) break;
-      const obuType = (hdr >> 3) & 0x0f;
-      const hasExtension = (hdr >> 2) & 1;
-      const hasSize = (hdr >> 1) & 1;
-      if (hasExtension) pos++;
-      let end = firstFrame.length;
-      if (hasSize) {
-        let obuSize = 0;
-        let shift = 0;
-        for (let i = 0; i < 8 && pos < firstFrame.length; i++) {
-          const b = firstFrame[pos++];
-          obuSize += (b & 0x7f) * (2 ** shift);
-          shift += 7;
-          if (!(b & 0x80)) break;
-        }
-        end = pos + obuSize;
-      }
-      if (obuType === 1 && end <= firstFrame.length) {
-        seqObu = firstFrame.subarray(start, end);
-        break;
-      }
-      pos = end;
-    }
-  }
+  const parsedProfile = Number.parseInt(parts[1] ?? "", 10);
+  const levelTier = parts[2] ?? "08M";
+  const parsedLevel = Number.parseInt(levelTier.slice(0, 2), 10);
+  const parsedTier = levelTier.endsWith("H") ? 1 : 0;
+  const parsedDepth = Number.parseInt(parts[3] ?? "", 10);
+  const parsedMono = parts.length >= 5 ? Number.parseInt(parts[4], 10) : NaN;
+  const subStr = parts.length >= 6 && parts[5].length === 3 ? parts[5] : null;
+
+  const profile = seq ? seq.seqProfile : (Number.isNaN(parsedProfile) ? 0 : parsedProfile);
+  const level = seq ? seq.seqLevelIdx0 : (Number.isNaN(parsedLevel) ? 8 : parsedLevel);
+  const tier = seq ? seq.seqTier0 : parsedTier;
+  const bitDepth = Number.isNaN(parsedDepth) ? 8 : parsedDepth;
+  const highBitdepth = seq ? seq.highBitdepth : (bitDepth >= 10 ? 1 : 0);
+  const twelveBit = seq ? seq.twelveBit : (bitDepth >= 12 ? 1 : 0);
+  const monochrome = seq ? seq.monochrome : (Number.isNaN(parsedMono) ? 0 : (parsedMono ? 1 : 0));
+  const subX = seq ? seq.subsamplingX : (subStr ? Number(subStr[0]) & 1 : 1);
+  const subY = seq ? seq.subsamplingY : (subStr ? Number(subStr[1]) & 1 : 1);
+  const chromaPos = seq ? seq.chromaSamplePosition : (subStr ? Number(subStr[2]) & 3 : 0);
 
   const header = new Uint8Array([
     0x81, // marker(1)=1, version(7)=1
     ((profile & 0x07) << 5) | (level & 0x1f),
-    ((tier & 0x01) << 7) | (highBitdepth << 6) | (twelveBit << 5) | (1 << 3) | (1 << 2), // 4:2:0 default
+    ((tier & 0x01) << 7) |
+      ((highBitdepth & 1) << 6) |
+      ((twelveBit & 1) << 5) |
+      ((monochrome & 1) << 4) |
+      ((subX & 1) << 3) |
+      ((subY & 1) << 2) |
+      (chromaPos & 3),
     0x00,
   ]);
-  return concatBytes([header, seqObu]);
+  return seq ? concatBytes([header, seq.rawObu]) : header;
 }
 
-function isValidLengthPrefixedNalus(data, lengthSize = 4) {
-  if (data.length < lengthSize + 1) return false;
+// ---------- H.264 & HEVC SPS Parsers (Dimensions + 10-bit HEVC hvcC Fields) ----------
+
+export function parseHevcSps(spsNalu) {
+  if (!spsNalu || spsNalu.byteLength < 15) return null;
+  const rbsp = removeEmulationPreventionBytes(spsNalu, 2);
+  if (rbsp.byteLength < 13) return null;
+  const br = new BitReader(rbsp);
+  try {
+    br.skipBits(4); // sps_video_parameter_set_id
+    const maxSubLayersMinus1 = br.readBits(3);
+    const temporalNesting = br.readBits(1);
+
+    // general_profile_tier_level (12 bytes starting at rbsp[1])
+    const ptl = rbsp.subarray(1, 13);
+    br.skipBits(96);
+
+    const subLayerProfilePresent = [];
+    const subLayerLevelPresent = [];
+    for (let i = 0; i < maxSubLayersMinus1; i++) {
+      subLayerProfilePresent.push(br.readBits(1));
+      subLayerLevelPresent.push(br.readBits(1));
+    }
+    if (maxSubLayersMinus1 > 0) {
+      for (let i = maxSubLayersMinus1; i < 8; i++) br.skipBits(2);
+    }
+    for (let i = 0; i < maxSubLayersMinus1; i++) {
+      if (subLayerProfilePresent[i]) br.skipBits(88);
+      if (subLayerLevelPresent[i]) br.skipBits(8);
+    }
+
+    br.readUe(); // sps_seq_parameter_set_id
+    const chromaFormatIdc = br.readUe();
+    let separateColourPlane = 0;
+    if (chromaFormatIdc === 3) {
+      separateColourPlane = br.readBits(1);
+    }
+    const picWidth = br.readUe();
+    const picHeight = br.readUe();
+    let cropLeft = 0;
+    let cropRight = 0;
+    let cropTop = 0;
+    let cropBottom = 0;
+    if (br.readBits(1)) {
+      cropLeft = br.readUe();
+      cropRight = br.readUe();
+      cropTop = br.readUe();
+      cropBottom = br.readUe();
+    }
+    const bitDepthLumaMinus8 = br.readUe();
+    const bitDepthChromaMinus8 = br.readUe();
+
+    const effChroma = separateColourPlane ? 0 : chromaFormatIdc;
+    const subWidthC = (effChroma === 1 || effChroma === 2) ? 2 : 1;
+    const subHeightC = effChroma === 1 ? 2 : 1;
+    const width = picWidth - subWidthC * (cropLeft + cropRight);
+    const height = picHeight - subHeightC * (cropTop + cropBottom);
+    if (width <= 0 || height <= 0) return null;
+
+    return {
+      ptl,
+      maxSubLayersMinus1,
+      temporalNesting,
+      chromaFormatIdc: effChroma,
+      bitDepthLumaMinus8,
+      bitDepthChromaMinus8,
+      width,
+      height,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseHevcDimensionsFromHvcC(hvcC) {
+  const bytes = hexToBytes(hvcC);
+  if (!bytes || bytes.byteLength < 23) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const numArrays = bytes[22];
+  let pos = 23;
+  for (let a = 0; a < numArrays && pos + 3 <= bytes.byteLength; a++) {
+    const naluType = bytes[pos] & 0x3f;
+    const numNalus = view.getUint16(pos + 1, false);
+    pos += 3;
+    for (let i = 0; i < numNalus && pos + 2 <= bytes.byteLength; i++) {
+      const len = view.getUint16(pos, false);
+      pos += 2;
+      if (pos + len > bytes.byteLength) return null;
+      if (naluType === 33) {
+        const parsed = parseHevcSps(bytes.subarray(pos, pos + len));
+        if (parsed) return { width: parsed.width, height: parsed.height };
+      }
+      pos += len;
+    }
+  }
+  return null;
+}
+
+export function parseAvcSps(spsNalu) {
+  if (!spsNalu || spsNalu.byteLength < 5) return null;
+  const rbsp = removeEmulationPreventionBytes(spsNalu, 1);
+  const br = new BitReader(rbsp);
+  try {
+    const profileIdc = br.readBits(8);
+    br.skipBits(16); // constraint flags + level_idc
+    br.readUe(); // seq_parameter_set_id
+
+    let chromaFormatIdc = 1;
+    let separateColourPlane = 0;
+    const highProfiles = new Set([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]);
+    if (highProfiles.has(profileIdc)) {
+      chromaFormatIdc = br.readUe();
+      if (chromaFormatIdc === 3) {
+        separateColourPlane = br.readBits(1);
+      }
+      br.readUe(); // bit_depth_luma_minus8
+      br.readUe(); // bit_depth_chroma_minus8
+      br.skipBits(1); // qpprime_y_zero_transform_bypass_flag
+      if (br.readBits(1)) {
+        // seq_scaling_matrix_present_flag
+        const count = chromaFormatIdc !== 3 ? 8 : 12;
+        for (let i = 0; i < count; i++) {
+          if (br.readBits(1)) {
+            const size = i < 6 ? 16 : 64;
+            let lastScale = 8;
+            let nextScale = 8;
+            for (let j = 0; j < size; j++) {
+              if (nextScale !== 0) {
+                const delta = br.readSe();
+                nextScale = (lastScale + delta + 256) % 256;
+              }
+              lastScale = nextScale === 0 ? lastScale : nextScale;
+            }
+          }
+        }
+      }
+    }
+
+    br.readUe(); // log2_max_frame_num_minus4
+    const picOrderCntType = br.readUe();
+    if (picOrderCntType === 0) {
+      br.readUe(); // log2_max_pic_order_cnt_lsb_minus4
+    } else if (picOrderCntType === 1) {
+      br.skipBits(1); // delta_pic_order_always_zero_flag
+      br.readSe(); // offset_for_non_ref_pic
+      br.readSe(); // offset_for_top_to_bottom_field
+      const numRefFrames = br.readUe();
+      for (let i = 0; i < numRefFrames; i++) br.readSe();
+    }
+
+    br.readUe(); // max_num_ref_frames
+    br.skipBits(1); // gaps_in_frame_num_value_allowed_flag
+    const picWidthInMbsMinus1 = br.readUe();
+    const picHeightInMapUnitsMinus1 = br.readUe();
+    const frameMbsOnlyFlag = br.readBits(1);
+    if (!frameMbsOnlyFlag) br.skipBits(1); // mb_adaptive_frame_field_flag
+    br.skipBits(1); // direct_8x8_inference_flag
+
+    let cropLeft = 0;
+    let cropRight = 0;
+    let cropTop = 0;
+    let cropBottom = 0;
+    if (br.readBits(1)) {
+      cropLeft = br.readUe();
+      cropRight = br.readUe();
+      cropTop = br.readUe();
+      cropBottom = br.readUe();
+    }
+
+    const chromaArrayType = separateColourPlane ? 0 : chromaFormatIdc;
+    const cropUnitX = chromaArrayType === 0 ? 1 : (chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1);
+    const cropUnitY = (chromaArrayType === 0 ? 1 : (chromaFormatIdc === 1 ? 2 : 1)) * (2 - frameMbsOnlyFlag);
+
+    const width = (picWidthInMbsMinus1 + 1) * 16 - cropUnitX * (cropLeft + cropRight);
+    const height = (2 - frameMbsOnlyFlag) * (picHeightInMapUnitsMinus1 + 1) * 16 - cropUnitY * (cropTop + cropBottom);
+    if (width <= 0 || height <= 0) return null;
+    return { width, height };
+  } catch {
+    return null;
+  }
+}
+
+export function parseAvcDimensionsFromAvcC(avcC) {
+  const bytes = hexToBytes(avcC);
+  if (!bytes || bytes.byteLength < 8) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const numSps = bytes[5] & 0x1f;
+  let pos = 6;
+  for (let i = 0; i < numSps && pos + 2 <= bytes.byteLength; i++) {
+    const len = view.getUint16(pos, false);
+    pos += 2;
+    if (pos + len > bytes.byteLength) return null;
+    const parsed = parseAvcSps(bytes.subarray(pos, pos + len));
+    if (parsed) return parsed;
+    pos += len;
+  }
+  return null;
+}
+
+// ---------- NALU Framing & Parameter-Set Policy (M3) ----------
+
+function readLengthPrefixedNalus(data, lengthSize = 4) {
+  if (data.length < lengthSize + 1) return null;
+  const nalus = [];
   let pos = 0;
-  let count = 0;
   while (pos < data.length) {
-    if (pos + lengthSize > data.length) return false;
+    if (pos + lengthSize > data.length) return null;
     let len = 0;
     for (let i = 0; i < lengthSize; i++) {
       len = len * 256 + data[pos + i];
     }
     pos += lengthSize;
-    if (len === 0 || pos + len > data.length) return false;
+    if (len === 0 || pos + len > data.length) return null;
+    nalus.push(data.subarray(pos, pos + len));
     pos += len;
-    count++;
   }
-  return count > 0 && pos === data.length;
+  return nalus.length > 0 && pos === data.length ? nalus : null;
 }
 
 function startsWithAnnexB(data) {
@@ -373,34 +754,55 @@ function lengthPrefixNalus(nalus) {
   return out;
 }
 
-// Normalize H.264 / HEVC sample into 4-byte length-prefixed NALUs (AVCC / HVCC).
-// Strips AUD NALUs (and out-of-band param sets when stripParamSets is true).
-export function normalizeNaluSample(data, family, stripParamSets = false) {
-  if (!startsWithAnnexB(data) || isValidLengthPrefixedNalus(data, 4)) {
-    return data;
-  }
-  const nalus = splitAnnexBNalus(data);
-  if (nalus.length === 0) return data;
+// Normalize both Annex-B and length-prefixed H.264/HEVC samples into 4-byte length-prefixed NALUs.
+// Parameter-set stripping follows the sample entry type (avc1/hvc1 = strip out-of-band PS; avc3/hev1 = keep).
+// L4: prefer Annex-B when no out-of-band avcC/hvcC description exists (avoids 00 00 01 XX colliding with LP length).
+export function normalizeNaluSample(data, family, sampleEntryType, inputLengthSize = 4, preferAnnexB = false) {
+  const stripParamSets = sampleEntryType === "avc1" || sampleEntryType === "hvc1";
+  let nalus = null;
+  let wasFourByteLp = false;
 
+  if (preferAnnexB && startsWithAnnexB(data)) {
+    nalus = splitAnnexBNalus(data);
+    wasFourByteLp = false;
+  } else {
+    nalus = readLengthPrefixedNalus(data, inputLengthSize);
+    wasFourByteLp = Boolean(nalus && inputLengthSize === 4);
+    if (!nalus) {
+      if (!startsWithAnnexB(data)) return data;
+      nalus = splitAnnexBNalus(data);
+      wasFourByteLp = false;
+    }
+  }
+  if (!nalus || nalus.length === 0) return data;
+
+  let changed = !wasFourByteLp;
   const filtered = [];
   for (let i = 0; i < nalus.length; i++) {
     const n = nalus[i];
-    if (n.byteLength === 0) continue;
+    if (n.byteLength === 0) {
+      changed = true;
+      continue;
+    }
     if (family === "h264") {
       const naluType = n[0] & 0x1f;
-      if (naluType === 9) continue; // AUD
-      if (stripParamSets && (naluType === 7 || naluType === 8)) continue; // SPS/PPS
+      if (naluType === 9 || (stripParamSets && (naluType === 7 || naluType === 8))) {
+        changed = true;
+        continue;
+      }
     } else if (family === "hevc") {
       const naluType = (n[0] >> 1) & 0x3f;
-      if (naluType === 35) continue; // AUD
-      if (stripParamSets && (naluType === 32 || naluType === 33 || naluType === 34)) continue; // VPS/SPS/PPS
+      if (naluType === 35 || (stripParamSets && (naluType === 32 || naluType === 33 || naluType === 34))) {
+        changed = true;
+        continue;
+      }
     }
     filtered.push(n);
   }
+  if (!changed) return data;
   return filtered.length > 0 ? lengthPrefixNalus(filtered) : lengthPrefixNalus(nalus);
 }
 
-// Synthesize avcC from Annex-B SPS/PPS if catalog omits description.
 export function buildAvcCFromAnnexB(frameData) {
   const nalus = splitAnnexBNalus(frameData);
   const sps = [];
@@ -425,7 +827,7 @@ export function buildAvcCFromAnnexB(frameData) {
   return concatBytes(parts);
 }
 
-// Synthesize minimal valid hvcC from Annex-B VPS/SPS/PPS if catalog omits description.
+// Synthesize spec-exact hvcC from Annex-B VPS/SPS/PPS including 10-bit Main 10 bit depths (M2).
 export function buildHvcCFromAnnexB(frameData) {
   const nalus = splitAnnexBNalus(frameData);
   const vps = [];
@@ -440,23 +842,13 @@ export function buildHvcCFromAnnexB(frameData) {
   }
   if (sps.length === 0 || pps.length === 0) return null;
 
-  // Parse basic profile_tier_level from SPS (remove emulation prevention bytes first).
-  const rbsp = [];
-  const rawSps = sps[0];
-  for (let i = 2; i < rawSps.length; i++) {
-    if (i >= 4 && rawSps[i] === 0x03 && rawSps[i - 1] === 0x00 && rawSps[i - 2] === 0x00) {
-      continue;
-    }
-    rbsp.push(rawSps[i]);
-  }
-  // rbsp[0]: sps_video_parameter_set_id(4), sps_max_sub_layers_minus1(3), sps_temporal_id_nesting_flag(1)
-  const maxSubLayersMinus1 = rbsp.length > 0 ? (rbsp[0] >> 1) & 0x07 : 0;
-  const temporalNesting = rbsp.length > 0 ? rbsp[0] & 0x01 : 1;
-  // general_profile_tier_level starts at rbsp[1] (12 bytes: 1 + 4 + 6 + 1)
-  const ptl = new Uint8Array(12);
-  for (let i = 0; i < 12 && i + 1 < rbsp.length; i++) {
-    ptl[i] = rbsp[i + 1];
-  }
+  const parsedSps = parseHevcSps(sps[0]);
+  const ptl = parsedSps?.ptl ?? new Uint8Array(12);
+  const maxSubLayersMinus1 = parsedSps?.maxSubLayersMinus1 ?? 0;
+  const temporalNesting = parsedSps?.temporalNesting ?? 1;
+  const chromaFormatIdc = parsedSps?.chromaFormatIdc ?? 1;
+  const bitDepthLumaMinus8 = parsedSps?.bitDepthLumaMinus8 ?? 0;
+  const bitDepthChromaMinus8 = parsedSps?.bitDepthChromaMinus8 ?? 0;
 
   const arrays = [];
   if (vps.length > 0) arrays.push([32, vps]);
@@ -464,16 +856,16 @@ export function buildHvcCFromAnnexB(frameData) {
 
   const header = new Uint8Array(23);
   header[0] = 1; // configurationVersion
-  header.set(ptl, 1); // bytes 1..12: profile_space/tier/idc, compat flags, constraint flags, level_idc
-  header[13] = 0xf0; // min_spatial_segmentation_idc (12 bits) = 0
+  header.set(ptl, 1); // bytes 1..12
+  header[13] = 0xf0; // min_spatial_segmentation_idc
   header[14] = 0x00;
-  header[15] = 0xfc; // parallelismType = 0
-  header[16] = 0xfd; // chromaFormat = 1 (4:2:0)
-  header[17] = 0xf8; // bitDepthLumaMinus8 = 0 (decoder parses true bit depth from SPS)
-  header[18] = 0xf8; // bitDepthChromaMinus8 = 0
-  header[19] = 0x00; // avgFrameRate = 0
+  header[15] = 0xfc; // parallelismType
+  header[16] = 0xfc | (chromaFormatIdc & 0x03);
+  header[17] = 0xf8 | (bitDepthLumaMinus8 & 0x07);
+  header[18] = 0xf8 | (bitDepthChromaMinus8 & 0x07);
+  header[19] = 0x00; // avgFrameRate
   header[20] = 0x00;
-  header[21] = ((maxSubLayersMinus1 + 1) << 3) | (temporalNesting << 2) | 3; // lengthSizeMinusOne = 3 (4 bytes)
+  header[21] = ((maxSubLayersMinus1 + 1) << 3) | (temporalNesting << 2) | 3; // lengthSizeMinusOne = 3
   header[22] = arrays.length;
 
   const parts = [header];
@@ -486,53 +878,115 @@ export function buildHvcCFromAnnexB(frameData) {
   return concatBytes(parts);
 }
 
-// Strip 7-byte (or 9-byte CRC) ADTS header from an AAC frame if present.
-export function sanitizeAacSample(data) {
-  if (data.length >= 7 && data[0] === 0xff && (data[1] & 0xf6) === 0xf0) {
-    const frameLength = ((data[3] & 0x03) << 11) | (data[4] << 3) | ((data[5] & 0xe0) >>> 5);
-    const headerLen = data[1] & 0x01 ? 7 : 9;
-    if (frameLength === data.length && data.length > headerLen) {
-      return data.subarray(headerLen);
-    }
+// ---------- AAC & Opus Helpers (M10 multi-frame ADTS, L1 expandable esds) ----------
+
+// Extract one or more raw AAC access units from either raw AAC or single/multi-frame ADTS payloads.
+export function extractAacAccessUnits(data) {
+  if (!data || data.byteLength === 0) return [];
+  if (data.length < 7 || data[0] !== 0xff || (data[1] & 0xf6) !== 0xf0) {
+    return [data];
   }
-  return data;
+  const units = [];
+  let pos = 0;
+  while (pos < data.length) {
+    if (pos + 7 > data.length || data[pos] !== 0xff || (data[pos + 1] & 0xf6) !== 0xf0) {
+      // Not valid concatenated ADTS — if nothing parsed yet, treat original payload as raw AAC
+      if (units.length === 0) return [data];
+      throw new Error("Truncated or malformed concatenated ADTS payload");
+    }
+    const protectionAbsent = data[pos + 1] & 0x01;
+    const headerLen = protectionAbsent ? 7 : 9;
+    const frameLength =
+      ((data[pos + 3] & 0x03) << 11) |
+      (data[pos + 4] << 3) |
+      ((data[pos + 5] & 0xe0) >>> 5);
+    const numRawBlocksMinus1 = data[pos + 6] & 0x03;
+    if (numRawBlocksMinus1 !== 0) {
+      throw new Error(`Unsupported ADTS frame with ${numRawBlocksMinus1 + 1} raw data blocks`);
+    }
+    if (frameLength <= headerLen || pos + frameLength > data.length) {
+      if (units.length === 0) return [data];
+      throw new Error(`Invalid ADTS frame length ${frameLength}`);
+    }
+    units.push(data.subarray(pos + headerLen, pos + frameLength));
+    pos += frameLength;
+  }
+  return units;
 }
 
 const AAC_SAMPLE_RATES = [
   96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
 
-export function buildFallbackAacAsc(sampleRate, channels) {
-  const srIdx = AAC_SAMPLE_RATES.indexOf(sampleRate);
-  const freqIdx = srIdx >= 0 ? srIdx : 3; // default 48000
-  const ch = Math.max(1, Math.min(channels || 2, 7));
-  const objectType = 2; // AAC-LC
-  return new Uint8Array([
-    ((objectType & 0x1f) << 3) | ((freqIdx >>> 1) & 0x07),
-    ((freqIdx & 0x01) << 7) | ((ch & 0x0f) << 3),
-  ]);
+export function parseAdtsHeader(data) {
+  if (!data || data.length < 7 || data[0] !== 0xff || (data[1] & 0xf6) !== 0xf0) return null;
+  const profile = ((data[2] >>> 6) & 0x03) + 1; // 1=Main, 2=LC, 3=SSR
+  const freqIdx = (data[2] >>> 2) & 0x0f;
+  const channels = ((data[2] & 0x01) << 2) | ((data[3] >>> 6) & 0x03);
+  const sampleRate = freqIdx < AAC_SAMPLE_RATES.length ? AAC_SAMPLE_RATES[freqIdx] : 0;
+  return { profile, freqIdx, sampleRate, channels };
 }
 
-export function aacSamplesPerFrame(ascBytes) {
-  // GASpecificConfig bit 0 (right after 16-bit header for standard AAC-LC) is frameLengthFlag (0=1024, 1=960)
-  if (ascBytes && ascBytes.length >= 2) {
-    const frameLengthFlag = (ascBytes[1] >>> 2) & 1;
-    if (frameLengthFlag === 1) return 960;
+export function normalizeAacCodec(codec) {
+  const c = String(codec || "mp4a.40.2").trim().toLowerCase();
+  if (c === "mp4a.40.02" || c === "mp4a.67") return "mp4a.40.2";
+  if (c === "mp4a.40.05") return "mp4a.40.5";
+  return c;
+}
+
+export function buildFallbackAacAsc(sampleRate, channels, codec = "mp4a.40.2", firstFrame = null) {
+  const c = normalizeAacCodec(codec);
+  const adts = firstFrame ? parseAdtsHeader(firstFrame) : null;
+  const ch = Math.max(1, Math.min((adts?.channels || channels || 2), 6));
+
+  // Explicit HE-AAC (SBR: mp4a.40.5 / mp4a.40.05) or HE-AACv2 (PS: mp4a.40.29) without catalog ASC (H3 + L5)
+  if (c === "mp4a.40.5" || c === "mp4a.40.29") {
+    const extRate = sampleRate || (adts?.sampleRate ? adts.sampleRate * 2 : 48000);
+    const coreRate = adts?.sampleRate && adts.sampleRate <= extRate
+      ? adts.sampleRate
+      : (extRate >= 32000 ? Math.round(extRate / 2) : extRate);
+    const coreIdx = AAC_SAMPLE_RATES.indexOf(coreRate);
+    const extIdx = AAC_SAMPLE_RATES.indexOf(extRate);
+    if (coreIdx < 0 || extIdx < 0) {
+      throw new Error(`Cannot synthesize HE-AAC AudioSpecificConfig for ${coreRate}->${extRate} Hz`);
+    }
+    const coreCh = c === "mp4a.40.29" ? 1 : ch;
+    const aot = c === "mp4a.40.29" ? 29 : 5;
+    // Explicit SBR/PS AudioSpecificConfig: AOT(5) | coreFreqIdx(4) | coreCh(4) | extFreqIdx(4) | coreAOT=2(5) | pad(2)
+    const b0 = ((aot & 0x1f) << 3) | ((coreIdx >>> 1) & 0x07);
+    const b1 = ((coreIdx & 0x01) << 7) | ((coreCh & 0x0f) << 3) | ((extIdx >>> 1) & 0x07);
+    const b2 = ((extIdx & 0x01) << 7) | ((2 & 0x1f) << 2);
+    const b3 = 0x00;
+    return new Uint8Array([b0, b1, b2, b3]);
   }
-  return 1024;
+
+  if (c !== "mp4a.40.2") {
+    throw new Error(`Missing AudioSpecificConfig for unsupported AAC codec profile: ${codec}`);
+  }
+
+  const effRate = adts?.sampleRate || sampleRate || 48000;
+  const srIdx = AAC_SAMPLE_RATES.indexOf(effRate);
+  if (srIdx < 0) {
+    throw new Error(`Unsupported AAC-LC sample rate without AudioSpecificConfig: ${effRate}`);
+  }
+  const objectType = 2; // AAC-LC
+  return new Uint8Array([
+    ((objectType & 0x1f) << 3) | ((srIdx >>> 1) & 0x07),
+    ((srIdx & 0x01) << 7) | ((ch & 0x0f) << 3),
+  ]);
 }
 
 // Parse exact Opus packet duration in 48 kHz samples from TOC byte (RFC 6716 §3.1).
 const OPUS_CONFIG_SAMPLES = [
-  480, 960, 1920, 2880, // 0..3 SILK NB
-  480, 960, 1920, 2880, // 4..7 SILK MB
-  480, 960, 1920, 2880, // 8..11 SILK WB
-  480, 960,             // 12..13 Hybrid SWB
-  480, 960,             // 14..15 Hybrid FB
-  120, 240, 480, 960,   // 16..19 CELT NB
-  120, 240, 480, 960,   // 20..23 CELT WB
-  120, 240, 480, 960,   // 24..27 CELT SWB
-  120, 240, 480, 960,   // 28..31 CELT FB
+  480, 960, 1920, 2880,
+  480, 960, 1920, 2880,
+  480, 960, 1920, 2880,
+  480, 960,
+  480, 960,
+  120, 240, 480, 960,
+  120, 240, 480, 960,
+  120, 240, 480, 960,
+  120, 240, 480, 960,
 ];
 
 export function opusPacketSamples(payload) {
@@ -548,10 +1002,8 @@ export function opusPacketSamples(payload) {
   return perFrame * (count || 1);
 }
 
-// Convert OpusHead (little-endian Ogg header) or bare params into ISO-BMFF dOps payload (big-endian).
 export function buildOpusDops(description, channels = 2, inputSampleRate = 48000) {
   const bytes = hexToBytes(description);
-  // Check for "OpusHead" magic (0x4f70757348656164)
   if (
     bytes &&
     bytes.length >= 19 &&
@@ -567,7 +1019,7 @@ export function buildOpusDops(description, channels = 2, inputSampleRate = 48000
     const extra = mappingFamily !== 0 && bytes.length > 19 ? bytes.subarray(19) : new Uint8Array(0);
     const out = new Uint8Array(11 + extra.byteLength);
     const ov = new DataView(out.buffer);
-    out[0] = 0; // Version
+    out[0] = 0;
     out[1] = outChannels;
     ov.setUint16(2, preSkip, false);
     ov.setUint32(4, inRate, false);
@@ -576,54 +1028,378 @@ export function buildOpusDops(description, channels = 2, inputSampleRate = 48000
     if (extra.byteLength > 0) out.set(extra, 11);
     return out;
   }
-  // If already a raw dOps payload (version byte 0, length >= 11)
   if (bytes && bytes.length >= 11 && bytes[0] === 0 && bytes[1] >= 1 && bytes[1] <= 8) {
     return bytes;
   }
   const out = new Uint8Array(11);
   const ov = new DataView(out.buffer);
   out[0] = 0;
-  out[1] = Math.max(1, Math.min(channels || 2, 8));
-  ov.setUint16(2, 312, false); // standard Opus pre-skip at 48kHz
+  out[1] = Math.max(1, Math.min(channels || 2, 2));
+  ov.setUint16(2, 312, false);
   ov.setUint32(4, inputSampleRate || 48000, false);
   ov.setInt16(8, 0, false);
   out[10] = 0;
   return out;
 }
 
-function buildEsdsBox(ascBytes, bitrate = 256000) {
-  const ascLen = ascBytes.byteLength;
-  const decConfigLen = 13 + 2 + ascLen;
-  const esDescLen = 3 + 2 + decConfigLen + 3;
-
-  const out = new Uint8Array(2 + esDescLen);
-  const view = new DataView(out.buffer);
-  let p = 0;
-  // ES_Descriptor (tag 0x03)
-  out[p++] = 0x03;
-  out[p++] = esDescLen;
-  view.setUint16(p, 1, false); p += 2; // ES_ID
-  out[p++] = 0x00; // flags
-  // DecoderConfigDescriptor (tag 0x04)
-  out[p++] = 0x04;
-  out[p++] = decConfigLen;
-  out[p++] = 0x40; // objectTypeIndication: MPEG-4 Audio
-  out[p++] = 0x15; // streamType=5 (audio), upstream=0, reserved=1
-  out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; // bufferSizeDB
-  const br = Math.max(0, Math.round(bitrate || 256000));
-  view.setUint32(p, br, false); p += 4; // maxBitrate
-  view.setUint32(p, br, false); p += 4; // avgBitrate
-  // DecoderSpecificInfo (tag 0x05)
-  out[p++] = 0x05;
-  out[p++] = ascLen;
-  out.set(ascBytes, p); p += ascLen;
-  // SLConfigDescriptor (tag 0x06)
-  out[p++] = 0x06;
-  out[p++] = 0x01;
-  out[p++] = 0x02;
-
-  return fullBox("esds", 0, 0, out);
+// ISO/IEC 14496-1 expandable 7-bit descriptor length encoding (L1).
+function encodeMp4Descriptor(tag, payload) {
+  const len = payload.byteLength;
+  const sizeBytes = [];
+  let rem = len;
+  do {
+    sizeBytes.unshift(rem & 0x7f);
+    rem >>>= 7;
+  } while (rem > 0);
+  for (let i = 0; i < sizeBytes.length - 1; i++) {
+    sizeBytes[i] |= 0x80;
+  }
+  const out = new Uint8Array(1 + sizeBytes.length + len);
+  out[0] = tag & 0xff;
+  out.set(sizeBytes, 1);
+  out.set(payload, 1 + sizeBytes.length);
+  return out;
 }
+
+function buildEsdsBox(ascBytes, bitrate = 256000) {
+  const decSpecificInfo = encodeMp4Descriptor(0x05, ascBytes);
+  const decConfigHeader = new Uint8Array(13);
+  const dv = new DataView(decConfigHeader.buffer);
+  decConfigHeader[0] = 0x40; // MPEG-4 Audio
+  decConfigHeader[1] = 0x15; // streamType=5 (audio), upstream=0, reserved=1
+  const br = Math.max(0, Math.round(bitrate || 256000));
+  dv.setUint32(5, br, false);
+  dv.setUint32(9, br, false);
+  const decConfigDesc = encodeMp4Descriptor(0x04, concatBytes([decConfigHeader, decSpecificInfo]));
+  const slConfigDesc = encodeMp4Descriptor(0x06, new Uint8Array([0x02]));
+  const esDesc = encodeMp4Descriptor(0x03, concatBytes([new Uint8Array([0x00, 0x01, 0x00]), decConfigDesc, slConfigDesc]));
+  return fullBox("esds", 0, 0, esDesc);
+}
+
+// ---------- CMAF Init & Media Segment Parser (C2 true DTS, C3, M1, M6) ----------
+
+function iterBoxes(data) {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const out = [];
+  let offset = 0;
+  while (offset < data.byteLength) {
+    const rem = data.byteLength - offset;
+    if (rem < 8) throw new Error(`Truncated MP4 box header (${rem} bytes left)`);
+    let size = view.getUint32(offset, false);
+    const type = String.fromCharCode(data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]);
+    let header = 8;
+    if (size === 1) {
+      if (rem < 16) throw new Error(`Truncated extended ${type} box`);
+      const large = view.getBigUint64(offset + 8, false);
+      if (large > BigInt(rem)) throw new Error(`Oversized ${type} box`);
+      size = Number(large);
+      header = 16;
+    } else if (size === 0) {
+      size = rem;
+    }
+    if (type === "uuid") header += 16;
+    if (size < header || size > rem) throw new Error(`Invalid ${type} box size ${size}`);
+    out.push({
+      type,
+      offset,
+      raw: data.subarray(offset, offset + size),
+      payload: data.subarray(offset + header, offset + size),
+    });
+    offset += size;
+  }
+  return out;
+}
+
+function findMp4Descriptor(data, targetTag) {
+  let pos = 0;
+  while (pos < data.length) {
+    const tag = data[pos++];
+    let size = 0;
+    for (let i = 0; i < 4; i++) {
+      if (pos >= data.length) throw new Error("Truncated MP4 descriptor size");
+      const b = data[pos++];
+      size = (size << 7) | (b & 0x7f);
+      if ((b & 0x80) === 0) break;
+    }
+    if (pos + size > data.length) throw new Error("Truncated MP4 descriptor body");
+    if (tag === targetTag) return data.subarray(pos, pos + size);
+    pos += size;
+  }
+  return null;
+}
+
+function extractAscFromEsds(esdsPayload) {
+  if (esdsPayload.byteLength < 6) return null;
+  const es = findMp4Descriptor(esdsPayload.subarray(4), 0x03);
+  if (!es || es.byteLength < 3) return null;
+  const flags = es[2];
+  let off = 3;
+  if (flags & 0x80) off += 2;
+  if (flags & 0x40) off += 1 + (es[off] ?? 0);
+  if (flags & 0x20) off += 2;
+  if (off >= es.byteLength) return null;
+  const dcd = findMp4Descriptor(es.subarray(off), 0x04);
+  if (!dcd || dcd.byteLength < 13) return null;
+  const dsi = findMp4Descriptor(dcd.subarray(13), 0x05);
+  return dsi ? new Uint8Array(dsi) : null;
+}
+
+export function parseCmafInit(initBytes) {
+  const top = iterBoxes(initBytes);
+  const moovBox = top.find((b) => b.type === "moov");
+  if (!moovBox) throw new Error("CMAF init segment missing moov");
+  const moov = iterBoxes(moovBox.payload);
+  const trakBox = moov.find((b) => b.type === "trak");
+  if (!trakBox) throw new Error("CMAF init segment missing trak");
+  const trak = iterBoxes(trakBox.payload);
+
+  let trackId = 1;
+  const tkhdBox = trak.find((b) => b.type === "tkhd");
+  if (tkhdBox) {
+    const tv = new DataView(tkhdBox.payload.buffer, tkhdBox.payload.byteOffset, tkhdBox.payload.byteLength);
+    const ver = tkhdBox.payload[0];
+    trackId = tv.getUint32(ver === 1 ? 20 : 12, false);
+  }
+
+  const mdiaBox = trak.find((b) => b.type === "mdia");
+  if (!mdiaBox) throw new Error("CMAF init segment missing mdia");
+  const mdia = iterBoxes(mdiaBox.payload);
+
+  const mdhdBox = mdia.find((b) => b.type === "mdhd");
+  if (!mdhdBox) throw new Error("CMAF init segment missing mdhd");
+  const mv = new DataView(mdhdBox.payload.buffer, mdhdBox.payload.byteOffset, mdhdBox.payload.byteLength);
+  const timescale = mv.getUint32(mdhdBox.payload[0] === 1 ? 20 : 12, false);
+  if (!timescale) throw new Error("CMAF mdhd timescale is zero");
+
+  const hdlrBox = mdia.find((b) => b.type === "hdlr");
+  if (!hdlrBox || hdlrBox.payload.byteLength < 12) throw new Error("CMAF init segment missing hdlr");
+  const handler = String.fromCharCode(
+    hdlrBox.payload[8], hdlrBox.payload[9], hdlrBox.payload[10], hdlrBox.payload[11]
+  );
+  const kind = handler === "soun" ? "audio" : handler === "vide" ? "video" : null;
+  if (!kind) throw new Error(`Unsupported CMAF track handler: ${handler}`);
+
+  const minf = iterBoxes(mdia.find((b) => b.type === "minf").payload);
+  const stbl = iterBoxes(minf.find((b) => b.type === "stbl").payload);
+  const stsdBox = stbl.find((b) => b.type === "stsd");
+  const entries = iterBoxes(stsdBox.payload.subarray(8));
+  if (entries.length === 0) throw new Error("CMAF stsd has no sample entries");
+  const entry = entries[0];
+
+  let width = 0;
+  let height = 0;
+  let description = null;
+  let color = null;
+  const extraBoxes = {};
+
+  const fixedLen = kind === "video" ? 78 : 28;
+  if (entry.payload.byteLength >= fixedLen) {
+    const ev = new DataView(entry.payload.buffer, entry.payload.byteOffset, entry.payload.byteLength);
+    if (kind === "video") {
+      width = ev.getUint16(24, false);
+      height = ev.getUint16(26, false);
+    }
+    const children = iterBoxes(entry.payload.subarray(fixedLen));
+    for (const child of children) {
+      if (child.type === "avcC" || child.type === "hvcC" || child.type === "av1C" || child.type === "dOps") {
+        description = new Uint8Array(child.payload);
+      } else if (child.type === "esds") {
+        description = extractAscFromEsds(child.payload);
+      } else if (child.type === "colr" || child.type === "mdcv" || child.type === "clli" || child.type === "pasp") {
+        extraBoxes[child.type] = new Uint8Array(child.raw);
+        if (child.type === "colr" && child.payload.byteLength >= 11) {
+          const ct = String.fromCharCode(child.payload[0], child.payload[1], child.payload[2], child.payload[3]);
+          if (ct === "nclx") {
+            const cv = new DataView(child.payload.buffer, child.payload.byteOffset, child.payload.byteLength);
+            color = {
+              primaries: cv.getUint16(4, false),
+              transfer: cv.getUint16(6, false),
+              matrix: cv.getUint16(8, false),
+              range: (child.payload[10] & 0x80) ? "full" : "limited",
+            };
+          }
+        }
+      }
+    }
+  }
+
+  let defaultSampleDuration = 0;
+  let defaultSampleSize = 0;
+  let defaultSampleFlags = 0;
+  const mvexBox = moov.find((b) => b.type === "mvex");
+  if (mvexBox) {
+    for (const b of iterBoxes(mvexBox.payload)) {
+      if (b.type !== "trex" || b.payload.byteLength < 24) continue;
+      const tv = new DataView(b.payload.buffer, b.payload.byteOffset, b.payload.byteLength);
+      if (tv.getUint32(4, false) === trackId) {
+        defaultSampleDuration = tv.getUint32(12, false);
+        defaultSampleSize = tv.getUint32(16, false);
+        defaultSampleFlags = tv.getUint32(20, false);
+        break;
+      }
+    }
+  }
+
+  return {
+    sampleEntryType: entry.type,
+    width,
+    height,
+    timescale,
+    trackId,
+    kind,
+    description,
+    color,
+    extraBoxes,
+    defaultSampleDuration,
+    defaultSampleSize,
+    defaultSampleFlags,
+  };
+}
+
+// Parse one or multiple moof+mdat fragments, preserving true DTS, PTS, duration, and sync flags (C2, M6).
+export function decodeCmafSegment(segment, init, moqTimestamp) {
+  const top = iterBoxes(segment);
+  const allSamples = [];
+
+  for (let idx = 0; idx < top.length; idx++) {
+    if (top[idx].type !== "moof") continue;
+    const moof = top[idx];
+    let mdat = null;
+    for (let j = idx + 1; j < top.length; j++) {
+      if (top[j].type === "mdat") {
+        mdat = top[j];
+        idx = j;
+        break;
+      }
+      if (top[j].type === "moof") break;
+    }
+    if (!mdat) throw new Error("CMAF moof missing matching mdat");
+
+    const moofChildren = iterBoxes(moof.payload);
+    const trafs = moofChildren.filter((b) => b.type === "traf");
+    let chosenTraf = null;
+    for (const t of trafs) {
+      const children = iterBoxes(t.payload);
+      const tfhd = children.find((b) => b.type === "tfhd");
+      if (!tfhd) continue;
+      const tv = new DataView(tfhd.payload.buffer, tfhd.payload.byteOffset, tfhd.payload.byteLength);
+      if (tv.getUint32(4, false) === init.trackId) {
+        chosenTraf = children;
+        break;
+      }
+    }
+    if (!chosenTraf && trafs.length > 0) {
+      chosenTraf = iterBoxes(trafs[0].payload);
+    }
+    if (!chosenTraf) continue;
+
+    let baseDecodeTime = 0;
+    const tfdtBox = chosenTraf.find((b) => b.type === "tfdt");
+    if (tfdtBox) {
+      const v = new DataView(tfdtBox.payload.buffer, tfdtBox.payload.byteOffset, tfdtBox.payload.byteLength);
+      baseDecodeTime = tfdtBox.payload[0] === 1
+        ? Number(v.getBigUint64(4, false))
+        : v.getUint32(4, false);
+    }
+
+    let defDur = init.defaultSampleDuration;
+    let defSize = init.defaultSampleSize;
+    let defFlags = init.defaultSampleFlags;
+    const tfhdBox = chosenTraf.find((b) => b.type === "tfhd");
+    if (tfhdBox) {
+      const v = new DataView(tfhdBox.payload.buffer, tfhdBox.payload.byteOffset, tfhdBox.payload.byteLength);
+      const flags = (tfhdBox.payload[1] << 16) | (tfhdBox.payload[2] << 8) | tfhdBox.payload[3];
+      let p = 8;
+      if (flags & 0x01) p += 8; // base_data_offset
+      if (flags & 0x02) p += 4; // sample_description_index
+      if (flags & 0x08) { defDur = v.getUint32(p, false); p += 4; }
+      if (flags & 0x10) { defSize = v.getUint32(p, false); p += 4; }
+      if (flags & 0x20) { defFlags = v.getUint32(p, false); p += 4; }
+    }
+
+    const truns = chosenTraf.filter((b) => b.type === "trun");
+    const mdatData = mdat.payload;
+    const mdatRelStart = (mdatData.byteOffset - segment.byteOffset) - moof.offset;
+    let dataOff = 0;
+    let decodeTime = baseDecodeTime;
+
+    for (const trunBox of truns) {
+      const v = new DataView(trunBox.payload.buffer, trunBox.payload.byteOffset, trunBox.payload.byteLength);
+      const ver = trunBox.payload[0];
+      const flags = (trunBox.payload[1] << 16) | (trunBox.payload[2] << 8) | trunBox.payload[3];
+      const sampleCount = v.getUint32(4, false);
+      let p = 8;
+      if (flags & 0x01) {
+        const trunOffset = v.getInt32(p, false);
+        p += 4;
+        if (trunOffset >= mdatRelStart) {
+          dataOff = trunOffset - mdatRelStart;
+        }
+      }
+      const firstFlags = (flags & 0x04) ? v.getUint32(p, false) : undefined;
+      if (flags & 0x04) p += 4;
+
+      for (let i = 0; i < sampleCount; i++) {
+        const sDur = (flags & 0x100) ? v.getUint32(p, false) : defDur;
+        if (flags & 0x100) p += 4;
+        const sSize = (flags & 0x200) ? v.getUint32(p, false) : defSize;
+        if (flags & 0x200) p += 4;
+        const eFlags = (flags & 0x400) ? v.getUint32(p, false) : undefined;
+        if (flags & 0x400) p += 4;
+        const cto = (flags & 0x800) ? (ver === 1 ? v.getInt32(p, false) : v.getUint32(p, false)) : 0;
+        if (flags & 0x800) p += 4;
+
+        if (sSize <= 0 || dataOff + sSize > mdatData.byteLength) {
+          throw new Error(`Invalid CMAF sample bounds (size=${sSize}, off=${dataOff}, mdat=${mdatData.byteLength})`);
+        }
+        const sFlags = i === 0 && firstFlags !== undefined ? firstFlags : (eFlags ?? defFlags);
+        const keyframe = init.kind === "video" && ((sFlags & (0x00010000 | 0x01000000)) === 0);
+        const data = new Uint8Array(mdatData.subarray(dataOff, dataOff + sSize));
+        dataOff += sSize;
+
+        allSamples.push({
+          data,
+          rawDts: decodeTime,
+          rawPts: decodeTime + cto,
+          durationUs: Math.round((sDur * 1_000_000) / init.timescale),
+          keyframe,
+        });
+        decodeTime += sDur;
+      }
+    }
+  }
+
+  if (allSamples.length === 0) return [];
+
+  // Map raw ticks onto the MoQ broadcast timeline (preserving exact PTS - DTS offsets!)
+  let minRawPts = allSamples[0].rawPts;
+  for (let i = 1; i < allSamples.length; i++) {
+    if (allSamples[i].rawPts < minRawPts) minRawPts = allSamples[i].rawPts;
+  }
+
+  // C1 fix: @moq/net Time.Timestamp exposes asMicros() (not toDuration()).
+  const scaledStartUs = moqTimestamp && moqTimestamp.scale != null && typeof moqTimestamp.asMicros === "function"
+    ? Math.round(moqTimestamp.asMicros())
+    : null;
+
+  return allSamples.map((s) => {
+    const ptsUs = scaledStartUs !== null
+      ? scaledStartUs + Math.round(((s.rawPts - minRawPts) * 1_000_000) / init.timescale)
+      : Math.round((s.rawPts * 1_000_000) / init.timescale);
+    const dtsUs = scaledStartUs !== null
+      ? scaledStartUs + Math.round(((s.rawDts - minRawPts) * 1_000_000) / init.timescale)
+      : Math.round((s.rawDts * 1_000_000) / init.timescale);
+    return {
+      data: s.data,
+      ptsUs,
+      dtsUs,
+      durationUs: s.durationUs,
+      keyframe: s.keyframe,
+    };
+  });
+}
+
+// ---------- Init & Media Segment Builders ----------
 
 function buildColrBox(color) {
   if (!color) return null;
@@ -675,13 +1451,13 @@ function buildClliBox(contentLight) {
 function buildMvhdBox() {
   const b = new Uint8Array(96);
   const v = new DataView(b.buffer);
-  v.setUint32(8, 1000, false); // timescale
-  v.setUint32(16, 0x00010000, false); // rate 1.0
-  v.setUint16(20, 0x0100, false); // volume 1.0
-  v.setUint32(32, 0x00010000, false); // matrix[0]
-  v.setUint32(48, 0x00010000, false); // matrix[4]
-  v.setUint32(64, 0x40000000, false); // matrix[8]
-  v.setUint32(92, 2, false); // next_track_ID
+  v.setUint32(8, 1000, false);
+  v.setUint32(16, 0x00010000, false);
+  v.setUint16(20, 0x0100, false);
+  v.setUint32(32, 0x00010000, false);
+  v.setUint32(48, 0x00010000, false);
+  v.setUint32(64, 0x40000000, false);
+  v.setUint32(92, 2, false);
   return fullBox("mvhd", 0, 0, b);
 }
 
@@ -689,9 +1465,7 @@ function buildTkhdBox(trackId, width, height, isAudio) {
   const b = new Uint8Array(80);
   const v = new DataView(b.buffer);
   v.setUint32(8, trackId, false);
-  if (isAudio) {
-    v.setUint16(32, 0x0100, false); // volume 1.0
-  }
+  if (isAudio) v.setUint16(32, 0x0100, false);
   v.setUint32(36, 0x00010000, false);
   v.setUint32(52, 0x00010000, false);
   v.setUint32(68, 0x40000000, false);
@@ -704,7 +1478,7 @@ function buildMdhdBox(timescale) {
   const b = new Uint8Array(20);
   const v = new DataView(b.buffer);
   v.setUint32(8, timescale >>> 0, false);
-  v.setUint16(16, 0x55c4, false); // 'und'
+  v.setUint16(16, 0x55c4, false);
   return fullBox("mdhd", 0, 0, b);
 }
 
@@ -751,6 +1525,35 @@ export function classifyAudioCodec(codec) {
   return "unknown";
 }
 
+function hasOutOfBandParamSets(family, descBytes) {
+  if (!descBytes) return false;
+  if (family === "h264") {
+    return descBytes.byteLength >= 7 && (descBytes[5] & 0x1f) > 0;
+  }
+  if (family === "hevc") {
+    return descBytes.byteLength >= 23 && descBytes[22] > 0;
+  }
+  return true;
+}
+
+export function getVideoSampleEntryType(codec, cmafInit = null) {
+  const family = classifyVideoCodec(codec);
+  if (family === "av1") return "av01";
+  if (family === "hevc") {
+    if (cmafInit?.sampleEntryType === "hev1" && !hasOutOfBandParamSets("hevc", cmafInit.description)) {
+      return "hev1";
+    }
+    return String(codec).startsWith("hev1") || cmafInit?.sampleEntryType === "hev1" ? "hev1" : "hvc1";
+  }
+  if (family === "h264") {
+    if (cmafInit?.sampleEntryType === "avc3" && !hasOutOfBandParamSets("h264", cmafInit.description)) {
+      return "avc3";
+    }
+    return String(codec).startsWith("avc3") || cmafInit?.sampleEntryType === "avc3" ? "avc3" : "avc1";
+  }
+  return null;
+}
+
 export function buildVideoInitSegment({
   trackId = 1,
   timescale = 1_000_000,
@@ -762,67 +1565,99 @@ export function buildVideoInitSegment({
   displayAspectHeight,
   color,
   firstKeyframe,
+  cmafInit,
 }) {
   const family = classifyVideoCodec(codec);
-  let descBytes = hexToBytes(description);
-  let width = codedWidth || 0;
-  let height = codedHeight || 0;
-  let sampleEntryType;
+  let descBytes = hexToBytes(description) || cmafInit?.description || null;
+  let width = codedWidth || cmafInit?.width || 0;
+  let height = codedHeight || cmafInit?.height || 0;
+  // M7: preserve CMAF in-band sample-entry type (avc3/hev1) so required in-band SPS/PPS are not stripped!
+  const sampleEntryType = getVideoSampleEntryType(codec, cmafInit);
+  let derivedColor = mergeColorMetadata(color, cmafInit?.color);
   let configBox;
+  let naluLengthSize = 4;
   const brands = ["isom", "iso6", "cmfc", "mp41"];
 
   if (family === "av1") {
+    const seqFromDesc = descBytes && descBytes.length > 4 && descBytes[0] === 0x81
+      ? parseAv1SequenceHeader(descBytes.subarray(4))
+      : null;
+    const seqFromKf = firstKeyframe ? parseAv1SequenceHeader(firstKeyframe) : null;
+    const seq = seqFromDesc || seqFromKf;
+
     if (!descBytes || descBytes.length < 4) {
       descBytes = buildFallbackAv1C(codec, firstKeyframe);
     }
-    if (!width || !height) {
-      const parsed = parseAv1Dimensions(descBytes);
-      if (parsed) {
-        width = parsed.width;
-        height = parsed.height;
-      }
+    if ((!width || !height) && seq) {
+      width = seq.width;
+      height = seq.height;
     }
-    sampleEntryType = "av01";
+    // M6: merge field-by-field across catalog -> CMAF -> extended codec string -> AV1 Sequence Header
+    derivedColor = mergeColorMetadata(color, cmafInit?.color, parseAv1CodecStringColor(codec), seq?.color);
     configBox = box("av1C", descBytes);
     brands.push("av01");
   } else if (family === "hevc") {
-    if (!descBytes && firstKeyframe) {
-      descBytes = buildHvcCFromAnnexB(firstKeyframe);
+    if ((!descBytes || (!hasOutOfBandParamSets("hevc", descBytes) && sampleEntryType === "hvc1")) && firstKeyframe) {
+      const built = buildHvcCFromAnnexB(firstKeyframe);
+      if (built) descBytes = built;
     }
     if (!descBytes) {
       throw new Error("Missing HEVC configuration (hvcC)");
     }
-    sampleEntryType = codec.startsWith("hev1") ? "hev1" : "hvc1";
-    configBox = box("hvcC", descBytes);
+    if (descBytes.byteLength >= 22) {
+      naluLengthSize = (descBytes[21] & 0x03) + 1;
+    }
+    if (!width || !height) {
+      const dims = parseHevcDimensionsFromHvcC(descBytes);
+      if (dims) {
+        width = dims.width;
+        height = dims.height;
+      }
+    }
+    const outDesc = new Uint8Array(descBytes);
+    if (outDesc.byteLength >= 22) outDesc[21] = (outDesc[21] & 0xfc) | 0x03;
+    configBox = box("hvcC", outDesc);
     brands.push(sampleEntryType);
   } else if (family === "h264") {
-    if (!descBytes && firstKeyframe) {
-      descBytes = buildAvcCFromAnnexB(firstKeyframe);
+    if ((!descBytes || (!hasOutOfBandParamSets("h264", descBytes) && sampleEntryType === "avc1")) && firstKeyframe) {
+      const built = buildAvcCFromAnnexB(firstKeyframe);
+      if (built) descBytes = built;
     }
     if (!descBytes) {
       throw new Error("Missing H.264 configuration (avcC)");
     }
-    sampleEntryType = codec.startsWith("avc3") ? "avc3" : "avc1";
-    configBox = box("avcC", descBytes);
+    if (descBytes.byteLength >= 5) {
+      naluLengthSize = (descBytes[4] & 0x03) + 1;
+    }
+    if (!width || !height) {
+      const dims = parseAvcDimensionsFromAvcC(descBytes);
+      if (dims) {
+        width = dims.width;
+        height = dims.height;
+      }
+    }
+    const outDesc = new Uint8Array(descBytes);
+    if (outDesc.byteLength >= 5) outDesc[4] = (outDesc[4] & 0xfc) | 0x03;
+    configBox = box("avcC", outDesc);
     brands.push(sampleEntryType);
   } else {
     throw new Error(`Unsupported video codec for native MSE player: ${codec}`);
   }
 
-  width = width || 1920;
-  height = height || 1080;
+  if (!width || !height) {
+    throw new Error(`Unable to determine video dimensions for ${codec}`);
+  }
 
-  // VisualSampleEntry fixed header (78 bytes)
   const vse = new Uint8Array(78);
   const v = new DataView(vse.buffer);
-  v.setUint16(6, 1, false); // data_reference_index
+  v.setUint16(6, 1, false);
   v.setUint16(24, width, false);
   v.setUint16(26, height, false);
-  v.setUint32(28, 0x00480000, false); // horizresolution 72 dpi
-  v.setUint32(32, 0x00480000, false); // vertresolution 72 dpi
-  v.setUint16(40, 1, false); // frame_count
-  v.setUint16(74, 0x0018, false); // depth 24
-  v.setInt16(76, -1, false); // pre_defined -1
+  v.setUint32(28, 0x00480000, false);
+  v.setUint32(32, 0x00480000, false);
+  v.setUint16(40, 1, false);
+  v.setUint16(74, 0x0018, false);
+  v.setInt16(76, -1, false);
 
   const childBoxes = [configBox];
   if (displayAspectWidth && displayAspectHeight) {
@@ -832,12 +1667,15 @@ export function buildVideoInitSegment({
       const g = gcd(num, den);
       childBoxes.push(box("pasp", u32(num / g), u32(den / g)));
     }
+  } else if (cmafInit?.extraBoxes?.pasp) {
+    childBoxes.push(cmafInit.extraBoxes.pasp);
   }
-  const colr = buildColrBox(color);
+
+  const colr = buildColrBox(derivedColor) || cmafInit?.extraBoxes?.colr || null;
   if (colr) childBoxes.push(colr);
-  const mdcv = buildMdcvBox(color?.mastering);
+  const mdcv = buildMdcvBox(derivedColor?.mastering) || cmafInit?.extraBoxes?.mdcv || null;
   if (mdcv) childBoxes.push(mdcv);
-  const clli = buildClliBox(color?.contentLight);
+  const clli = buildClliBox(derivedColor?.contentLight) || cmafInit?.extraBoxes?.clli || null;
   if (clli) childBoxes.push(clli);
 
   const sampleEntry = box(sampleEntryType, vse, ...childBoxes);
@@ -848,12 +1686,22 @@ export function buildVideoInitSegment({
   const moov = box("moov", buildMvhdBox(), trak, buildMvexBox(trackId));
   const ftyp = box("ftyp", ascii4("isom"), u32(0x200), ...brands.map(ascii4));
 
+  const outCodec =
+    sampleEntryType === "avc3" && codec.startsWith("avc1")
+      ? `avc3${codec.slice(4)}`
+      : sampleEntryType === "hev1" && codec.startsWith("hvc1")
+        ? `hev1${codec.slice(4)}`
+        : codec;
+
   return {
     initSegment: concatBytes([ftyp, moov]),
     width,
     height,
     family,
-    mimeType: `video/mp4; codecs="${codec}"`,
+    sampleEntryType,
+    naluLengthSize,
+    color: derivedColor,
+    mimeType: `video/mp4; codecs="${outCodec}"`,
   };
 }
 
@@ -864,8 +1712,11 @@ export function buildAudioInitSegment({
   sampleRate = 48000,
   numberOfChannels = 2,
   bitrate = 128000,
+  cmafInit,
+  firstFrame,
 }) {
   const family = classifyAudioCodec(codec);
+  const rawDesc = hexToBytes(description) || cmafInit?.description || null;
   let timescale;
   let sampleEntryType;
   let configBox;
@@ -875,13 +1726,13 @@ export function buildAudioInitSegment({
   let ascBytes = null;
 
   if (family === "aac") {
-    ascBytes = hexToBytes(description) || buildFallbackAacAsc(entryRate, entryChannels);
+    ascBytes = rawDesc || buildFallbackAacAsc(entryRate, entryChannels, codec, firstFrame);
     timescale = entryRate;
     sampleEntryType = "mp4a";
     configBox = buildEsdsBox(ascBytes, bitrate);
-    mimeCodec = codec;
+    mimeCodec = normalizeAacCodec(codec);
   } else if (family === "opus") {
-    const dops = buildOpusDops(description, entryChannels, entryRate);
+    const dops = buildOpusDops(rawDesc, entryChannels, entryRate);
     entryChannels = dops[1];
     entryRate = 48000;
     timescale = 48000;
@@ -892,12 +1743,11 @@ export function buildAudioInitSegment({
     throw new Error(`Unsupported audio codec for native MSE player: ${codec}`);
   }
 
-  // AudioSampleEntry fixed header (28 bytes)
   const ase = new Uint8Array(28);
   const v = new DataView(ase.buffer);
-  v.setUint16(6, 1, false); // data_reference_index
+  v.setUint16(6, 1, false);
   v.setUint16(16, entryChannels, false);
-  v.setUint16(18, 16, false); // sampleSize
+  v.setUint16(18, 16, false);
   v.setUint32(24, ((Math.min(entryRate, 65535) & 0xffff) << 16) >>> 0, false);
 
   const sampleEntry = box(sampleEntryType, ase, configBox);
@@ -935,7 +1785,7 @@ export function buildMediaSegment({
   }
 
   const mfhd = fullBox("mfhd", 0, 0, u32(sequenceNumber >>> 0));
-  const tfhd = fullBox("tfhd", 0, 0x020000, u32(trackId)); // default-base-is-moof
+  const tfhd = fullBox("tfhd", 0, 0x020000, u32(trackId));
 
   const tfdtBody = new Uint8Array(8);
   const tfdtView = new DataView(tfdtBody.buffer);
@@ -950,7 +1800,6 @@ export function buildMediaSegment({
   const trunBody = new Uint8Array(8 + sampleCount * entrySize);
   const trunView = new DataView(trunBody.buffer);
   trunView.setUint32(0, sampleCount, false);
-  // data_offset at byte 4 will be patched once moof size is known
   let p = 8;
   for (let i = 0; i < sampleCount; i++) {
     const s = samples[i];
@@ -958,15 +1807,17 @@ export function buildMediaSegment({
     trunView.setUint32(p, s.data.byteLength >>> 0, false); p += 4;
     trunView.setUint32(p, (s.flags ?? SAMPLE_FLAGS_SYNC) >>> 0, false); p += 4;
     if (hasCto) {
-      trunView.setInt32(p, Math.round(s.cto || 0), false); p += 4;
+      const cto = Math.round(s.cto || 0);
+      if (cto < -2147483648 || cto > 2147483647) {
+        throw new RangeError(`Composition time offset overflow: ${cto}`);
+      }
+      trunView.setInt32(p, cto, false); p += 4;
     }
   }
   const trun = fullBox("trun", trunVersion, trunFlags, trunBody);
   const traf = box("traf", tfhd, tfdt, trun);
   const moof = box("moof", mfhd, traf);
 
-  // Patch trun data_offset = moof.byteLength + 8 (mdat header size)
-  // moof(8) + mfhd(16) + traf(8) + tfhd(16) + tfdt(20) + trunHeader(12) + sampleCount(4) = 84
   const trunDataOffsetPos = 8 + mfhd.byteLength + 8 + tfhd.byteLength + tfdt.byteLength + 12 + 4;
   new DataView(moof.buffer).setInt32(trunDataOffsetPos, moof.byteLength + 8, false);
 

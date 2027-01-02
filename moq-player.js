@@ -5,6 +5,7 @@ import {
   resolveTrackName,
   CatalogVideo,
   CatalogAudio,
+  CatalogAac,
   PRIORITY,
   ContainerConsumer,
   Legacy,
@@ -12,8 +13,6 @@ import {
   Raw,
   Cts,
   delaySubscription,
-  CmafFormat,
-  decodeCmafInit,
   Duration,
   Effect,
   Signal,
@@ -25,12 +24,21 @@ import {
   buildMediaSegment,
   classifyVideoCodec,
   classifyAudioCodec,
+  normalizeAacCodec,
+  getVideoSampleEntryType,
   sanitizeAv1Sample,
   normalizeNaluSample,
-  sanitizeAacSample,
-  aacSamplesPerFrame,
+  extractAacAccessUnits,
   opusPacketSamples,
   parseAv1Dimensions,
+  parseAv1SequenceHeader,
+  parseAv1CodecStringColor,
+  mergeColorMetadata,
+  parseHevcDimensionsFromHvcC,
+  parseAvcDimensionsFromAvcC,
+  parseCmafInit,
+  decodeCmafSegment,
+  hexToBytes,
   SAMPLE_FLAGS_SYNC,
   SAMPLE_FLAGS_NON_SYNC,
 } from "./fmp4.js";
@@ -39,8 +47,19 @@ const DEFAULT_TARGET_LATENCY_SEC = 1.0;
 const RELAY_DELAY_MIN_MS = 1000;
 const RELAY_DELAY_MAX_MS = 4000;
 const AUDIO_BATCH_SIZE = 3;
+const PAUSE_SUSPEND_DELAY_MS = 3000;
+const MAX_RESTARTS_WINDOW_MS = 20_000;
+const MAX_RESTARTS_IN_WINDOW = 4;
+const RESTART_BACKOFF_MS = [0, 1200, 2500, 4500];
 
-function getMediaSourceCtor() {
+class StaleOperationError extends Error {
+  constructor() {
+    super("Stale MSE operation");
+    this.name = "StaleOperationError";
+  }
+}
+
+export function getMediaSourceCtor() {
   if (typeof window === "undefined") return null;
   if ("MediaSource" in window && typeof window.MediaSource?.isTypeSupported === "function") {
     return { Ctor: window.MediaSource, managed: false };
@@ -60,7 +79,29 @@ function base64ToBytes(b64) {
   return out;
 }
 
-function createContainerFormat(config, kind) {
+// Custom CMAF container format preserving full init metadata (M1/C3), multi-moof (M6), and true DTS (C2).
+class CmafTrackFormat {
+  constructor(initInfo, timingMap) {
+    this.kind = initInfo.kind;
+    this.initInfo = initInfo;
+    this.timingMap = timingMap;
+  }
+
+  decode(payload, timestamp) {
+    const samples = decodeCmafSegment(payload, this.initInfo, timestamp);
+    return samples.map((s) => {
+      this.timingMap.set(s.data, { dtsUs: s.dtsUs, durationUs: s.durationUs });
+      return {
+        payload: s.data,
+        timestamp: Duration.micros(Math.max(0, s.ptsUs)),
+        keyframe: s.keyframe,
+        duration: s.durationUs > 0 ? Duration.micros(s.durationUs) : undefined,
+      };
+    });
+  }
+}
+
+function createContainerFormat(config, kind, cmafInit, cmafTimingMap) {
   const container = config?.container ?? { kind: "legacy" };
   switch (container.kind) {
     case "legacy":
@@ -71,13 +112,63 @@ function createContainerFormat(config, kind) {
       return new Raw.Format(config);
     case "cts":
       return new Cts.Format(config);
-    case "cmaf": {
-      const init = decodeCmafInit(base64ToBytes(container.init));
-      return new CmafFormat(init);
-    }
+    case "cmaf":
+      return new CmafTrackFormat(cmafInit, cmafTimingMap);
     default:
       throw new Error(`Unsupported container format for ${kind}: ${container.kind}`);
   }
+}
+
+const SUPPORTED_CONTAINERS = new Set(["legacy", "loc", "raw", "cts", "cmaf"]);
+
+function isSupportedContainer(cfg) {
+  const kind = cfg?.container?.kind ?? "legacy";
+  if (!SUPPORTED_CONTAINERS.has(kind)) return false;
+  if (kind === "cmaf") {
+    if (!cfg.container?.init) return false;
+    try {
+      parseOptionalCmafInit(cfg);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+// L2: compare only decode-relevant config fields so bitrate/jitter/label updates don't force re-subscribe.
+function videoDecodeKey(cfg) {
+  if (!cfg) return "";
+  return JSON.stringify({
+    codec: cfg.codec ?? null,
+    description: cfg.description ?? null,
+    codedWidth: cfg.codedWidth ?? null,
+    codedHeight: cfg.codedHeight ?? null,
+    displayAspectWidth: cfg.displayAspectWidth ?? null,
+    displayAspectHeight: cfg.displayAspectHeight ?? null,
+    framerate: cfg.framerate ?? null,
+    reorder: cfg.reorder ?? null,
+    color: cfg.color ?? null,
+    container: cfg.container ?? null,
+    track: cfg.track ?? null,
+  });
+}
+
+function audioDecodeKey(cfg) {
+  if (!cfg) return "";
+  return JSON.stringify({
+    codec: cfg.codec ?? null,
+    description: cfg.description ?? null,
+    sampleRate: cfg.sampleRate ?? null,
+    numberOfChannels: cfg.numberOfChannels ?? null,
+    container: cfg.container ?? null,
+    track: cfg.track ?? null,
+    warmup: cfg.warmup ?? null,
+  });
+}
+
+function parseOptionalCmafInit(config) {
+  if (config?.container?.kind !== "cmaf" || !config.container.init) return null;
+  return parseCmafInit(base64ToBytes(config.container.init));
 }
 
 export function formatBitrateLabel(bps) {
@@ -87,6 +178,23 @@ export function formatBitrateLabel(bps) {
     return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} Mbps`;
   }
   return `${Math.round(bps / 1000)} kbps`;
+}
+
+// M6: unified field-by-field color metadata merger shared with fmp4.js init builder.
+export function resolveEffectiveVideoColor(config, cmafInit = null) {
+  let seqColor = null;
+  if (config?.codec?.startsWith("av01")) {
+    const descBytes = hexToBytes(config.description) || cmafInit?.description || null;
+    if (descBytes && descBytes.length > 4 && descBytes[0] === 0x81) {
+      seqColor = parseAv1SequenceHeader(descBytes.subarray(4))?.color || null;
+    }
+  }
+  return mergeColorMetadata(
+    config?.color,
+    cmafInit?.color,
+    config?.codec?.startsWith("av01") ? parseAv1CodecStringColor(config.codec) : null,
+    seqColor
+  );
 }
 
 export function isHdrColor(color) {
@@ -103,18 +211,35 @@ export function describeColorSpace(color) {
 }
 
 export function getRenditionMeta(name, config) {
-  let width = config?.codedWidth;
-  let height = config?.codedHeight;
-  if ((!width || !height) && config?.codec?.startsWith("av01") && config?.description) {
-    const parsed = parseAv1Dimensions(config.description);
+  let cmafInit = null;
+  try {
+    cmafInit = parseOptionalCmafInit(config);
+  } catch {
+    // Validated when subscribing
+  }
+
+  let width = config?.codedWidth || cmafInit?.width || 0;
+  let height = config?.codedHeight || cmafInit?.height || 0;
+  const desc = config?.description || cmafInit?.description || null;
+  if ((!width || !height) && desc) {
+    const family = classifyVideoCodec(config?.codec);
+    const parsed = family === "av1"
+      ? parseAv1Dimensions(desc)
+      : family === "hevc"
+        ? parseHevcDimensionsFromHvcC(desc)
+        : family === "h264"
+          ? parseAvcDimensionsFromAvcC(desc)
+          : null;
     if (parsed) {
       width = parsed.width;
       height = parsed.height;
     }
   }
+
+  const effectiveColor = resolveEffectiveVideoColor(config, cmafInit);
   const bitrate = config?.bitrate ?? 0;
   const bitrateLabel = formatBitrateLabel(bitrate);
-  const hdr = isHdrColor(config?.color);
+  const hdr = isHdrColor(effectiveColor);
   const shortLabel = height ? `${height}p${hdr ? " HDR" : ""}` : name;
   const baseTitle = height ? `${height}p${hdr ? " HDR" : ""}` : name;
   const title = bitrateLabel ? `${baseTitle} · ${bitrateLabel}` : baseTitle;
@@ -131,14 +256,14 @@ export function getRenditionMeta(name, config) {
 
   return {
     name,
-    width: width || 0,
-    height: height || 0,
+    width,
+    height,
     area,
     bitrate,
     framerate: config?.framerate || 0,
     codec: config?.codec || "",
     hdr,
-    color: config?.color,
+    color: effectiveColor,
     shortLabel,
     title,
     subtitle,
@@ -146,65 +271,284 @@ export function getRenditionMeta(name, config) {
   };
 }
 
-class QueuedSourceBuffer {
-  constructor(mediaSource, sourceBuffer, videoEl, mimeType) {
+// Compute exact multi-range intersection of two TimeRanges / sorted [start, end] arrays (H6).
+export function extractTimeRanges(timeRanges) {
+  if (!timeRanges || typeof timeRanges.length !== "number") return [];
+  const out = [];
+  for (let i = 0; i < timeRanges.length; i++) {
+    const s = timeRanges.start(i);
+    const e = timeRanges.end(i);
+    if (e > s) out.push([s, e]);
+  }
+  return out;
+}
+
+export function intersectRanges(a, b) {
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const start = Math.max(a[i][0], b[j][0]);
+    const end = Math.min(a[i][1], b[j][1]);
+    if (end > start) out.push([start, end]);
+    if (a[i][1] < b[j][1]) i++;
+    else j++;
+  }
+  return out;
+}
+
+// PTS-only B-frame / non-reordered video decode timestamp reconstructor (C2 + H1 drift-free).
+export class VideoDecodeScheduler {
+  constructor({ nominalDurUs, hasExplicitFramerate = false, explicitReorder = false }) {
+    this.nominalDurUs = Math.max(1000, Math.round(nominalDurUs || 33_333));
+    this.hasExplicitFramerate = Boolean(hasExplicitFramerate);
+    this.reordered = Boolean(explicitReorder);
+    this.decodeClockUs = null;
+    this.lookahead = [];
+    this.recentPts = [];
+    this.lastKfPtsUs = null;
+    this.framesSinceKf = 0;
+    this.pendingCmafJoin = null;
+  }
+
+  reset() {
+    this.decodeClockUs = null;
+    this.lookahead = [];
+    this.recentPts = [];
+    this.lastKfPtsUs = null;
+    this.framesSinceKf = 0;
+    this.pendingCmafJoin = null;
+  }
+
+  #observePts(relPtsUs) {
+    if (this.hasExplicitFramerate) return;
+    this.recentPts.push(relPtsUs);
+    if (this.recentPts.length > 24) this.recentPts.shift();
+    if (this.recentPts.length >= 4) {
+      const sorted = Array.from(new Set(this.recentPts)).sort((a, b) => a - b);
+      const deltas = [];
+      for (let i = 1; i < sorted.length; i++) {
+        const d = sorted[i] - sorted[i - 1];
+        if (d >= 4000 && d <= 200_000) deltas.push(d);
+      }
+      if (deltas.length >= 2) {
+        deltas.sort((a, b) => a - b);
+        // Use lower-quartile / minimum consistent PTS spacing as true frame cadence (handles 24/25/30/50/60/120fps)
+        this.nominalDurUs = deltas[Math.floor(deltas.length * 0.25)];
+      }
+    }
+  }
+
+  // Push a frame; returns 0..3 ready frames with { ...frame, dtsUs, ctoUs, durationUs }.
+  push(frame) {
+    // True CMAF DTS path: bypass PTS-only reconstruction, while closing any DTS hole left by dropped open-GOP RASL frames.
+    if (frame.trueDtsUs !== undefined && frame.trueDtsUs !== null) {
+      const durUs = frame.explicitDurUs && frame.explicitDurUs > 0 ? frame.explicitDurUs : this.nominalDurUs;
+      const cur = {
+        ...frame,
+        dtsUs: frame.trueDtsUs,
+        ctoUs: frame.relPtsUs - frame.trueDtsUs,
+        durationUs: durUs,
+      };
+      if (frame.isJoinKeyframe) {
+        const prev = this.pendingCmafJoin;
+        this.pendingCmafJoin = cur;
+        return prev ? [prev] : [];
+      }
+      if (this.pendingCmafJoin) {
+        const kf = this.pendingCmafJoin;
+        this.pendingCmafJoin = null;
+        if (cur.dtsUs > kf.dtsUs + kf.durationUs + 1000) {
+          const shiftedDts = Math.max(kf.dtsUs, cur.dtsUs - kf.durationUs);
+          kf.dtsUs = shiftedDts;
+          kf.ctoUs = kf.relPtsUs - shiftedDts;
+        }
+        return [kf, cur];
+      }
+      return [cur];
+    }
+
+    this.#observePts(frame.relPtsUs);
+
+    if (this.reordered) {
+      return [this.#emitReordered(frame)];
+    }
+
+    const ready = [];
+    if (this.lookahead.length === 0) {
+      this.lookahead.push(frame);
+      return ready;
+    }
+
+    if (this.lookahead.length === 1) {
+      const f0 = this.lookahead[0];
+      const delta = frame.relPtsUs - f0.relPtsUs;
+      if (delta < 0) {
+        this.reordered = true;
+        this.decodeClockUs = f0.relPtsUs;
+        this.lookahead = [];
+        ready.push(this.#emitReordered(f0));
+        ready.push(this.#emitReordered(frame));
+        return ready;
+      }
+      if (delta > Math.round(this.nominalDurUs * 1.5) && delta <= this.nominalDurUs * 16) {
+        this.lookahead.push(frame);
+        return ready;
+      }
+      const durUs = f0.explicitDurUs || (delta >= 1000 && delta <= 2_000_000 ? delta : this.nominalDurUs);
+      ready.push({ ...f0, dtsUs: f0.relPtsUs, ctoUs: 0, durationUs: durUs });
+      this.lookahead = [frame];
+      return ready;
+    }
+
+    const [f0, f1] = this.lookahead;
+    this.lookahead = [];
+    if (frame.relPtsUs < f1.relPtsUs) {
+      this.reordered = true;
+      // Refine cadence immediately from the 3 observed PTS points (e.g. 0, 50ms, 16.67ms -> 16.67ms!)
+      if (!this.hasExplicitFramerate) {
+        const pts3 = [f0.relPtsUs, f1.relPtsUs, frame.relPtsUs].sort((a, b) => a - b);
+        const minStep = Math.min(pts3[1] - pts3[0], pts3[2] - pts3[1]);
+        if (minStep >= 4000 && minStep <= 200_000) this.nominalDurUs = minStep;
+      }
+      this.decodeClockUs = f0.relPtsUs;
+      ready.push(this.#emitReordered(f0));
+      ready.push(this.#emitReordered(f1));
+      ready.push(this.#emitReordered(frame));
+      return ready;
+    }
+    const d0 = f0.explicitDurUs || Math.min(2_000_000, Math.max(1000, f1.relPtsUs - f0.relPtsUs));
+    const d1 = f1.explicitDurUs || Math.min(2_000_000, Math.max(1000, frame.relPtsUs - f1.relPtsUs));
+    ready.push({ ...f0, dtsUs: f0.relPtsUs, ctoUs: 0, durationUs: d0 });
+    ready.push({ ...f1, dtsUs: f1.relPtsUs, ctoUs: 0, durationUs: d1 });
+    this.lookahead = [frame];
+    return ready;
+  }
+
+  flush() {
+    if (this.pendingCmafJoin) {
+      const kf = this.pendingCmafJoin;
+      this.pendingCmafJoin = null;
+      return [kf];
+    }
+    if (this.lookahead.length === 0) return [];
+    const items = this.lookahead.splice(0);
+    if (this.reordered) {
+      return items.map((f) => this.#emitReordered(f));
+    }
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const cur = items[i];
+      const next = items[i + 1];
+      const delta = next ? next.relPtsUs - cur.relPtsUs : 0;
+      const durUs = cur.explicitDurUs || (delta >= 1000 && delta <= 2_000_000 ? delta : this.nominalDurUs);
+      out.push({ ...cur, dtsUs: cur.relPtsUs, ctoUs: 0, durationUs: durUs });
+    }
+    return out;
+  }
+
+  #emitReordered(frame) {
+    // H1: refine frame cadence at GOP boundaries and bound drift in both directions while keeping DTS monotonic.
+    if (frame.keyframe) {
+      if (!this.hasExplicitFramerate && this.lastKfPtsUs !== null && this.framesSinceKf >= 4) {
+        const avgStep = Math.round((frame.relPtsUs - this.lastKfPtsUs) / this.framesSinceKf);
+        if (avgStep >= 4000 && avgStep <= 200_000) {
+          this.nominalDurUs = avgStep;
+        }
+      }
+      this.lastKfPtsUs = frame.relPtsUs;
+      this.framesSinceKf = 0;
+    }
+
+    let durUs = frame.explicitDurUs && frame.explicitDurUs > 0 ? frame.explicitDurUs : this.nominalDurUs;
+    if (this.decodeClockUs === null) {
+      this.decodeClockUs = frame.relPtsUs;
+    } else if (frame.keyframe && frame.relPtsUs - this.decodeClockUs > Math.max(500_000, this.nominalDurUs * 16)) {
+      // Real forward gap: snap decode clock up to keyframe PTS
+      this.decodeClockUs = frame.relPtsUs;
+    } else if (this.decodeClockUs > frame.relPtsUs + this.nominalDurUs * 2) {
+      // Decode clock ran ahead of PTS: gently compress step while keeping strictly monotonic DTS
+      const excess = this.decodeClockUs - frame.relPtsUs;
+      durUs = Math.max(1000, durUs - Math.min(Math.round(durUs * 0.5), Math.round(excess * 0.25)));
+    } else if (frame.keyframe && frame.relPtsUs > this.decodeClockUs + this.nominalDurUs * 2) {
+      // H2: catch up decode clock by extending duration rather than jumping DTS forward (avoids Chrome buffer holes).
+      const deficit = frame.relPtsUs - this.decodeClockUs;
+      durUs += Math.min(deficit, this.nominalDurUs);
+    }
+
+    const dtsUs = this.decodeClockUs;
+    this.decodeClockUs += durUs;
+    this.framesSinceKf++;
+    return {
+      ...frame,
+      dtsUs,
+      ctoUs: frame.relPtsUs - dtsUs,
+      durationUs: durUs,
+    };
+  }
+}
+
+// Serialized MSE SourceBuffer wrapper that propagates async/sync errors properly (H1, H2, H3, H8).
+export class QueuedSourceBuffer {
+  constructor(mediaSource, sourceBuffer, videoEl, mimeType, { getSafePruneEnd = null, onBufferError = null } = {}) {
     this.mediaSource = mediaSource;
     this.sb = sourceBuffer;
     this.video = videoEl;
     this.mimeType = mimeType;
+    this.getSafePruneEnd = getSafePruneEnd;
+    this.onBufferError = onBufferError;
     this.queue = [];
     this.busy = false;
     this.closed = false;
     this.lastPruneAt = 0;
-    this.onError = null;
   }
 
-  enqueue(op) {
-    if (this.closed) return Promise.resolve();
+  enqueue(op, isValid = null) {
+    if (this.closed) return Promise.reject(new StaleOperationError());
     return new Promise((resolve, reject) => {
-      this.queue.push({ op, resolve, reject });
+      this.queue.push({ op, isValid, resolve, reject });
       this.#drain();
     });
   }
 
-  append(bytes) {
-    return this.enqueue({ kind: "append", bytes });
+  append(bytes, isValid = null) {
+    return this.enqueue({ kind: "append", bytes }, isValid);
   }
 
-  remove(start, end) {
-    return this.enqueue({ kind: "remove", start, end });
+  remove(start, end, isValid = null) {
+    return this.enqueue({ kind: "remove", start, end }, isValid);
   }
 
-  changeType(mimeType) {
-    return this.enqueue({ kind: "changeType", mimeType });
+  changeType(mimeType, isValid = null) {
+    return this.enqueue({ kind: "changeType", mimeType }, isValid);
   }
 
-  maybePrune() {
+  maybePrune(isValid = null) {
     const now = performance.now();
     if (now - this.lastPruneAt < 4000) return;
     this.lastPruneAt = now;
     if (this.closed || this.mediaSource.readyState !== "open") return;
     try {
       const b = this.sb.buffered;
-      if (b.length > 0 && this.video.currentTime - b.start(0) > 15) {
-        const end = Math.max(0, this.video.currentTime - 10);
-        if (end > b.start(0) + 1) {
-          this.remove(0, end).catch(() => {});
-        }
+      if (!b || b.length === 0) return;
+      const start0 = b.start(0);
+      const end = this.getSafePruneEnd
+        ? this.getSafePruneEnd(6.0)
+        : Math.max(0, this.video.currentTime - 10.0);
+      if (end > start0 + 1.0) {
+        this.remove(0, end, isValid).catch(() => {});
       }
     } catch {
       // Ignore transient buffered access errors
     }
   }
 
-  getBufferedRange() {
-    if (this.closed) return null;
+  getBufferedRanges() {
+    if (this.closed) return [];
     try {
-      const b = this.sb.buffered;
-      if (!b || b.length === 0) return null;
-      return { start: b.start(0), end: b.end(b.length - 1), ranges: b };
+      return extractTimeRanges(this.sb.buffered);
     } catch {
-      return null;
+      return [];
     }
   }
 
@@ -212,20 +556,30 @@ class QueuedSourceBuffer {
     this.closed = true;
     const pending = this.queue.splice(0);
     for (const item of pending) {
-      item.resolve();
+      item.reject(new StaleOperationError());
     }
   }
 
-  async #waitUpdateEnd() {
-    if (!this.sb.updating) return;
-    await new Promise((resolve) => {
-      const done = () => {
-        this.sb.removeEventListener("updateend", done);
-        this.sb.removeEventListener("error", done);
-        resolve();
+  #waitUpdateResult() {
+    if (!this.sb.updating) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let failed = null;
+      const onError = () => {
+        failed = new Error("SourceBuffer async update error");
       };
-      this.sb.addEventListener("updateend", done, { once: true });
-      this.sb.addEventListener("error", done, { once: true });
+      const onAbort = () => {
+        failed = new StaleOperationError();
+      };
+      const onEnd = () => {
+        this.sb.removeEventListener("error", onError);
+        this.sb.removeEventListener("abort", onAbort);
+        this.sb.removeEventListener("updateend", onEnd);
+        if (failed) reject(failed);
+        else resolve();
+      };
+      this.sb.addEventListener("error", onError, { once: true });
+      this.sb.addEventListener("abort", onAbort, { once: true });
+      this.sb.addEventListener("updateend", onEnd, { once: true });
     });
   }
 
@@ -234,43 +588,54 @@ class QueuedSourceBuffer {
     this.busy = true;
     try {
       while (this.queue.length > 0 && !this.closed) {
+        const item = this.queue.shift();
+        if (item.isValid && !item.isValid()) {
+          item.reject(new StaleOperationError());
+          continue;
+        }
         if (this.mediaSource.readyState !== "open") {
+          item.reject(new StaleOperationError());
           this.close();
           break;
         }
-        const item = this.queue.shift();
         try {
-          await this.#waitUpdateEnd();
-          if (this.closed || this.mediaSource.readyState !== "open") {
-            item.resolve();
-            break;
+          if (this.sb.updating) {
+            await this.#waitUpdateResult();
+          }
+          if (this.closed || (item.isValid && !item.isValid()) || this.mediaSource.readyState !== "open") {
+            item.reject(new StaleOperationError());
+            continue;
           }
           const { op } = item;
           if (op.kind === "changeType") {
-            if (typeof this.sb.changeType === "function") {
-              this.sb.changeType(op.mimeType);
-              this.mimeType = op.mimeType;
+            if (typeof this.sb.changeType !== "function") {
+              throw new Error("SourceBuffer.changeType() unsupported");
             }
+            this.sb.changeType(op.mimeType);
+            this.mimeType = op.mimeType;
           } else if (op.kind === "remove") {
             if (op.end > op.start) {
               this.sb.remove(op.start, op.end);
-              await this.#waitUpdateEnd();
+              await this.#waitUpdateResult();
             }
           } else if (op.kind === "append") {
             try {
               this.sb.appendBuffer(op.bytes);
-              await this.#waitUpdateEnd();
+              await this.#waitUpdateResult();
             } catch (err) {
-              if (err?.name === "QuotaExceededError" && this.mediaSource.readyState === "open") {
-                const pruneEnd = Math.max(0, this.video.currentTime - 2);
+              if (err?.name === "QuotaExceededError" && !this.closed && this.mediaSource.readyState === "open") {
+                const pruneEnd = this.getSafePruneEnd
+                  ? this.getSafePruneEnd(0.05)
+                  : Math.max(0, this.video.currentTime - 2.0);
                 if (pruneEnd > 0) {
                   this.sb.remove(0, pruneEnd);
-                  await this.#waitUpdateEnd();
+                  await this.#waitUpdateResult();
                 }
-                if (!this.closed && this.mediaSource.readyState === "open") {
-                  this.sb.appendBuffer(op.bytes);
-                  await this.#waitUpdateEnd();
+                if (this.closed || (item.isValid && !item.isValid()) || this.mediaSource.readyState !== "open") {
+                  throw new StaleOperationError();
                 }
+                this.sb.appendBuffer(op.bytes);
+                await this.#waitUpdateResult();
               } else {
                 throw err;
               }
@@ -278,10 +643,11 @@ class QueuedSourceBuffer {
           }
           item.resolve();
         } catch (err) {
-          if (!this.closed) {
-            this.onError?.(err);
+          item.reject(err);
+          // H2: notify the MediaSource epoch even if the initiating rendition runner was already superseded!
+          if (err?.name !== "StaleOperationError") {
+            this.onBufferError?.(err);
           }
-          item.resolve();
         }
       }
     } finally {
@@ -308,6 +674,7 @@ export class MoqMsePlayer extends EventTarget {
       isHdr: false,
       colorLabel: "SDR",
       autoplayMuted: false,
+      autoplayBlocked: false,
       transport: null,
     };
 
@@ -315,9 +682,11 @@ export class MoqMsePlayer extends EventTarget {
     this.#rootEffect = null;
     this.#broadcastSignal = new Signal(broadcastName || null);
     this.#following = null;
+    this.#activeBroadcast = null;
     this.#sessionGen = 0;
     this.#activeSession = null;
     this.#destroyed = false;
+    this.userPaused = false;
 
     this.video.playsInline = true;
     try {
@@ -326,17 +695,22 @@ export class MoqMsePlayer extends EventTarget {
       // Ignore if unsupported
     }
 
-    this.#onVideoWaiting = () => this.#checkPlayback(true);
-    this.#onVideoCanPlay = () => this.#checkPlayback(false);
+    this.#onVideoWaiting = () => this.#activeSession?.tickPlayback(true);
+    this.#onVideoCanPlay = () => this.#activeSession?.tickPlayback(false);
+    this.#onVideoPause = () => this.#activeSession?.onVideoPause();
+    this.#onVideoPlay = () => this.#activeSession?.onVideoPlay();
     this.#onVideoError = () => {
       const mediaErr = this.video.error;
-      if (!mediaErr || !this.#activeSession) return;
+      if (!mediaErr || !this.#activeSession || this.#activeSession.destroyed) return;
       const msg = mediaErr.message || `Media decode error (code ${mediaErr.code})`;
       this.#setState({ status: "error", error: new Error(msg) });
     };
+
     this.video.addEventListener("waiting", this.#onVideoWaiting);
     this.video.addEventListener("stalled", this.#onVideoWaiting);
     this.video.addEventListener("canplay", this.#onVideoCanPlay);
+    this.video.addEventListener("pause", this.#onVideoPause);
+    this.video.addEventListener("play", this.#onVideoPlay);
     this.video.addEventListener("error", this.#onVideoError);
   }
 
@@ -344,11 +718,14 @@ export class MoqMsePlayer extends EventTarget {
   #rootEffect;
   #broadcastSignal;
   #following;
+  #activeBroadcast;
   #sessionGen;
   #activeSession;
   #destroyed;
   #onVideoWaiting;
   #onVideoCanPlay;
+  #onVideoPause;
+  #onVideoPlay;
   #onVideoError;
 
   start() {
@@ -362,8 +739,16 @@ export class MoqMsePlayer extends EventTarget {
       return;
     }
 
-    this.#conn = new Connection({ url: new URL(this.relayUrl) });
-    this.#rootEffect = new Effect();
+    try {
+      this.#conn = new Connection({ url: new URL(this.relayUrl) });
+      this.#rootEffect = new Effect();
+    } catch (err) {
+      this.#setState({
+        status: "unsupported",
+        error: err instanceof Error ? err : new Error(String(err)),
+      });
+      return;
+    }
 
     this.#rootEffect.run((effect) => {
       const connErr = effect.get(this.#conn.error);
@@ -395,10 +780,14 @@ export class MoqMsePlayer extends EventTarget {
     });
   }
 
-  setBroadcast(broadcastName) {
+  setBroadcast(broadcastName, { preservePause = false } = {}) {
     if (this.#destroyed || broadcastName === this.broadcastName) return;
     this.broadcastName = broadcastName;
+    if (!preservePause) {
+      this.userPaused = false;
+    }
     this.state.manualRendition = null;
+    this.#activeBroadcast = null;
     this.#teardownSession();
     this.#setState({
       status: "connecting",
@@ -415,7 +804,7 @@ export class MoqMsePlayer extends EventTarget {
 
   setManualRendition(name) {
     const next = name || null;
-    if (next === this.state.manualRendition) return;
+    if (next === this.state.manualRendition && !this.#activeSession?.failed) return;
     this.#setState({ manualRendition: next });
     if (this.#activeSession) {
       this.#activeSession.selectVideoRendition(next);
@@ -423,13 +812,27 @@ export class MoqMsePlayer extends EventTarget {
   }
 
   jumpToLive() {
+    this.userPaused = false;
     const session = this.#activeSession;
     if (!session) return;
+    if (this.state.autoplayBlocked) {
+      this.#setState({ autoplayBlocked: false });
+    }
+    if (session.suspendedForPause) {
+      session.resumeFromPause();
+      // M4: invoke play() synchronously inside the user gesture so gesture-gated browsers unlock playback.
+      this.video.play().catch(() => {});
+      return;
+    }
     const bounds = session.getCommonBuffered();
-    if (!bounds) return;
-    const target = Math.max(bounds.start, bounds.end - this.targetLatencySec);
+    if (!bounds) {
+      this.video.play().catch(() => {});
+      return;
+    }
+    const rawTarget = bounds.end - this.targetLatencySec;
+    const clamped = Math.min(Math.max(bounds.start, rawTarget), Math.max(bounds.start, bounds.end - 0.05));
     try {
-      this.video.currentTime = target;
+      this.video.currentTime = clamped;
       this.video.playbackRate = 1.0;
     } catch {
       // Ignore seek failures
@@ -442,8 +845,10 @@ export class MoqMsePlayer extends EventTarget {
     const vq = typeof this.video.getVideoPlaybackQuality === "function"
       ? this.video.getVideoPlaybackQuality()
       : null;
-    const vRange = session?.videoSb?.getBufferedRange();
-    const aRange = session?.audioSb?.getBufferedRange();
+    const vRanges = session?.videoSb?.getBufferedRanges() ?? [];
+    const aRanges = session?.audioSb?.getBufferedRanges() ?? [];
+    const vEnd = vRanges.length > 0 ? vRanges[vRanges.length - 1][1] : null;
+    const aEnd = aRanges.length > 0 ? aRanges[aRanges.length - 1][1] : null;
     const common = session?.getCommonBuffered();
     const ct = this.video.currentTime || 0;
 
@@ -457,8 +862,8 @@ export class MoqMsePlayer extends EventTarget {
       colorLabel: this.state.colorLabel,
       audioConfig: this.state.audioConfig,
       latencySec: common ? Math.max(0, common.end - ct) : null,
-      videoBufSec: vRange ? Math.max(0, vRange.end - ct) : null,
-      audioBufSec: aRange ? Math.max(0, aRange.end - ct) : null,
+      videoBufSec: vEnd !== null ? Math.max(0, vEnd - ct) : null,
+      audioBufSec: aEnd !== null ? Math.max(0, aEnd - ct) : null,
       playbackRate: this.video.playbackRate,
       droppedFrames: vq?.droppedVideoFrames ?? 0,
       totalFrames: vq?.totalVideoFrames ?? 0,
@@ -469,6 +874,7 @@ export class MoqMsePlayer extends EventTarget {
 
   destroy() {
     this.#destroyed = true;
+    this.#activeBroadcast = null;
     this.#teardownSession();
     this.#following?.close();
     this.#following = null;
@@ -479,9 +885,12 @@ export class MoqMsePlayer extends EventTarget {
     this.video.removeEventListener("waiting", this.#onVideoWaiting);
     this.video.removeEventListener("stalled", this.#onVideoWaiting);
     this.video.removeEventListener("canplay", this.#onVideoCanPlay);
+    this.video.removeEventListener("pause", this.#onVideoPause);
+    this.video.removeEventListener("play", this.#onVideoPlay);
     this.video.removeEventListener("error", this.#onVideoError);
   }
 
+  // M11 fix: only read following.synced when broadcast is absent, and key session lifetime on broadcast identity.
   #attachFollow(origin, broadcastName, effect) {
     this.#following?.close();
     const following = origin.follow(Path.from(broadcastName));
@@ -489,34 +898,38 @@ export class MoqMsePlayer extends EventTarget {
     effect.cleanup(() => {
       following.close();
       if (this.#following === following) this.#following = null;
+      this.#activeBroadcast = null;
+      this.#teardownSession();
     });
 
     effect.run((inner) => {
       const broadcast = inner.get(following.active);
-      const synced = inner.get(following.synced);
-
-      if (!broadcast) {
-        this.#teardownSession();
-        if (synced) {
-          this.#setState({
-            status: "offline",
-            error: null,
-            renditions: [],
-            activeRendition: null,
-            audioConfig: null,
-            isHdr: false,
-            colorLabel: "SDR",
-          });
-        } else {
-          this.#setState({ status: "connecting", error: null });
+      if (broadcast) {
+        if (this.#activeBroadcast !== broadcast) {
+          this.#activeBroadcast = broadcast;
+          this.#startSession(broadcast);
         }
         return;
       }
 
-      this.#startSession(broadcast);
-      inner.cleanup(() => {
+      const synced = inner.get(following.synced);
+      if (this.#activeBroadcast) {
+        this.#activeBroadcast = null;
         this.#teardownSession();
-      });
+      }
+      if (synced) {
+        this.#setState({
+          status: "offline",
+          error: null,
+          renditions: [],
+          activeRendition: null,
+          audioConfig: null,
+          isHdr: false,
+          colorLabel: "SDR",
+        });
+      } else {
+        this.#setState({ status: "connecting", error: null });
+      }
     });
   }
 
@@ -554,17 +967,13 @@ export class MoqMsePlayer extends EventTarget {
     }
   }
 
-  #checkPlayback(fromWaiting) {
-    this.#activeSession?.tickPlayback(fromWaiting);
-  }
-
   #setState(patch) {
     Object.assign(this.state, patch);
     this.dispatchEvent(new CustomEvent("statechange", { detail: { ...this.state } }));
   }
 }
 
-class BroadcastMseSession {
+export class BroadcastMseSession {
   constructor({ player, video, broadcast, msInfo, targetLatencySec, isCurrent, onState }) {
     this.player = player;
     this.video = video;
@@ -579,6 +988,9 @@ class BroadcastMseSession {
     this.objectUrl = null;
     this.videoSb = null;
     this.audioSb = null;
+    this.epochGen = 0;
+    this.buffersReadyPromise = null;
+    this.topology = { videoMime: null, audioMime: null };
 
     this.catalog = null;
     this.renditionMetas = [];
@@ -587,45 +999,115 @@ class BroadcastMseSession {
     this.activeAudioName = null;
     this.activeAudioConfig = null;
 
+    this.videoGen = 0;
+    this.audioGen = 0;
     this.videoRunnerAbort = null;
     this.audioRunnerAbort = null;
+    this.activeAudioRunner = null;
     this.videoSeq = 1;
     this.audioSeq = 1;
     this.videoFramesAppended = 0;
     this.audioFramesAppended = 0;
+    this.videoKeyframesSec = [];
 
-    // Shared broadcast PTS epoch (in microseconds) so video & audio align at t=0.000s
     this.baseTimeUs = null;
-    this.pendingAudioBeforeAnchor = [];
     this.hasVideoTrack = false;
     this.hasAudioTrack = false;
     this.startedPlayback = false;
     this.firstFrameAt = 0;
     this.waitingSince = 0;
     this.paceTimer = null;
-    this.msOpenPromise = null;
+
+    // H7 pause suspension, M3 player-scoped pause intent, M1 terminal failure latch & H1/H2 restart guard
+    this.pauseSuspendTimer = null;
+    this.restartTimer = null;
+    this.suspendedForPause = false;
+    this.internalPause = false;
+    this.failed = false;
+    this.detectedVideoColor = null;
+    this.detectedVideoKey = null;
+    this.restartTimestamps = [];
+  }
+
+  get userPaused() {
+    return Boolean(this.player?.userPaused);
+  }
+
+  set userPaused(val) {
+    if (this.player) this.player.userPaused = Boolean(val);
   }
 
   start() {
-    this.#initMediaSource();
     this.paceTimer = window.setInterval(() => this.tickPlayback(false), 350);
     this.#watchCatalogLoop();
   }
 
-  #initMediaSource() {
+  // C1 fix: synchronously create ALL required SourceBuffers on sourceopen BEFORE any init append!
+  #initMediaSourceForTopology(videoMime, audioMime, { keepRunners = false } = {}) {
+    this.#clearRestartTimer();
+    if (!keepRunners) {
+      this.#abortTrackRunners();
+    }
     this.#cleanupMediaSource();
+
+    const myEpoch = ++this.epochGen;
+    this.failed = false;
+    this.topology = { videoMime, audioMime };
+    this.baseTimeUs = null;
+    this.startedPlayback = false;
+    this.firstFrameAt = 0;
+    this.waitingSince = 0;
+    this.videoSeq = 1;
+    this.audioSeq = 1;
+    this.videoKeyframesSec = [];
+
+    if (!videoMime && !audioMime) {
+      this.buffersReadyPromise = Promise.resolve(false);
+      return myEpoch;
+    }
+
     const { Ctor, managed } = this.msInfo;
     const ms = new Ctor();
     this.mediaSource = ms;
 
-    this.msOpenPromise = new Promise((resolve) => {
-      if (ms.readyState === "open") {
-        resolve(ms);
-        return;
-      }
-      ms.addEventListener("sourceopen", () => resolve(ms), { once: true });
-    });
+    this.buffersReadyPromise = new Promise((resolve, reject) => {
+      const onOpen = () => {
+        if (this.destroyed || !this.isCurrent() || myEpoch !== this.epochGen || ms.readyState !== "open") {
+          resolve(false);
+          return;
+        }
+        try {
+          const onBufErr = (err) => this.#onEpochBufferError(myEpoch, err);
+          if (videoMime) {
+            const vSb = ms.addSourceBuffer(videoMime);
+            vSb.mode = "segments";
+            this.videoSb = new QueuedSourceBuffer(ms, vSb, this.video, videoMime, {
+              getSafePruneEnd: (keepSec) => this.getSafeVideoPruneEnd(keepSec),
+              onBufferError: onBufErr,
+            });
+          }
+          if (audioMime) {
+            const aSb = ms.addSourceBuffer(audioMime);
+            aSb.mode = "segments";
+            this.audioSb = new QueuedSourceBuffer(ms, aSb, this.video, audioMime, {
+              onBufferError: onBufErr,
+            });
+          }
+          resolve(true);
+        } catch (err) {
+          reject(err);
+        }
+      };
 
+      if (ms.readyState === "open") {
+        onOpen();
+      } else {
+        ms.addEventListener("sourceopen", onOpen, { once: true });
+      }
+    });
+    this.buffersReadyPromise.catch(() => {});
+
+    // Attach to <video>; Safari/iOS ManagedMediaSource REQUIRES disableRemotePlayback = true beforehand!
     if (managed) {
       this.video.disableRemotePlayback = true;
       try {
@@ -638,6 +1120,17 @@ class BroadcastMseSession {
       this.objectUrl = URL.createObjectURL(ms);
       this.video.src = this.objectUrl;
     }
+    return myEpoch;
+  }
+
+  #abortTrackRunners() {
+    this.videoGen++;
+    this.audioGen++;
+    this.videoRunnerAbort?.abort();
+    this.audioRunnerAbort?.abort();
+    this.videoRunnerAbort = null;
+    this.audioRunnerAbort = null;
+    this.activeAudioRunner = null;
   }
 
   #cleanupMediaSource() {
@@ -656,12 +1149,15 @@ class BroadcastMseSession {
     this.mediaSource = null;
 
     try {
+      this.internalPause = true;
       this.video.pause();
       if (this.video.srcObject) this.video.srcObject = null;
       this.video.removeAttribute("src");
       this.video.load();
     } catch {
       // Ignore
+    } finally {
+      this.internalPause = false;
     }
     if (this.objectUrl) {
       URL.revokeObjectURL(this.objectUrl);
@@ -669,17 +1165,131 @@ class BroadcastMseSession {
     }
   }
 
+  #clearRestartTimer() {
+    if (this.restartTimer) {
+      window.clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+  }
+
   destroy() {
     this.destroyed = true;
+    this.epochGen++;
     if (this.paceTimer) {
       window.clearInterval(this.paceTimer);
       this.paceTimer = null;
     }
-    this.videoRunnerAbort?.abort();
-    this.audioRunnerAbort?.abort();
-    this.videoRunnerAbort = null;
-    this.audioRunnerAbort = null;
+    if (this.pauseSuspendTimer) {
+      window.clearTimeout(this.pauseSuspendTimer);
+      this.pauseSuspendTimer = null;
+    }
+    this.#clearRestartTimer();
+    this.#abortTrackRunners();
     this.#cleanupMediaSource();
+  }
+
+  // H2: handle async SourceBuffer error at the MediaSource epoch level (covers quality-switch race).
+  #onEpochBufferError(epochGen, err) {
+    if (this.destroyed || !this.isCurrent() || epochGen !== this.epochGen) return;
+    this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(String(err)));
+  }
+
+  #schedulePauseSuspend() {
+    if (this.destroyed || this.suspendedForPause) return;
+    if (this.pauseSuspendTimer) window.clearTimeout(this.pauseSuspendTimer);
+    this.pauseSuspendTimer = window.setTimeout(() => {
+      this.pauseSuspendTimer = null;
+      if (this.destroyed || !this.isCurrent() || !this.video.paused) return;
+      this.suspendedForPause = true;
+      this.#abortTrackRunners();
+    }, PAUSE_SUSPEND_DELAY_MS);
+  }
+
+  // M1: mark session terminally failed so tickPlayback() never overwrites status:"error" with "live".
+  #fail(err) {
+    this.#clearRestartTimer();
+    this.failed = true;
+    this.#abortTrackRunners();
+    this.onState({
+      status: "error",
+      error: err instanceof Error ? err : new Error(String(err)),
+    });
+  }
+
+  // H7 + M3 + H1: track explicit user pause intent, ignoring internal teardown pauses and video decode errors.
+  onVideoPause() {
+    if (this.destroyed || this.internalPause || this.failed || !this.startedPlayback || this.video.error) return;
+    this.userPaused = true;
+    this.#schedulePauseSuspend();
+  }
+
+  onVideoPlay() {
+    this.userPaused = false;
+    if (this.player.state.autoplayBlocked) {
+      this.onState({ autoplayBlocked: false });
+    }
+    if (this.pauseSuspendTimer) {
+      window.clearTimeout(this.pauseSuspendTimer);
+      this.pauseSuspendTimer = null;
+    }
+    if (this.suspendedForPause) {
+      this.resumeFromPause();
+    }
+  }
+
+  // M8: on resume, reconcile against the latest catalog rather than blindly reviving removed tracks.
+  resumeFromPause() {
+    if (this.destroyed || !this.isCurrent()) return;
+    this.#clearRestartTimer();
+    this.userPaused = false;
+    this.suspendedForPause = false;
+    this.restartTimestamps = [];
+    if (this.catalog) {
+      this.#applyCatalog(this.catalog, true);
+    } else {
+      this.#restartFromActiveCatalog();
+    }
+  }
+
+  // H8: keyframe-aware pruning boundary strictly behind the currently playing GOP.
+  getSafeVideoPruneEnd(keepBehindSec) {
+    const ct = this.video.currentTime || 0;
+    const kfs = this.videoKeyframesSec;
+    if (kfs.length < 2) return 0;
+
+    // Find start of the currently playing GOP (latest keyframe <= currentTime + small epsilon)
+    let activeGopIdx = -1;
+    for (let i = kfs.length - 1; i >= 0; i--) {
+      if (kfs[i] <= ct + 0.05) {
+        activeGopIdx = i;
+        break;
+      }
+    }
+    if (activeGopIdx <= 0) return 0;
+
+    const activeGopStart = kfs[activeGopIdx];
+    const cutoff = activeGopStart - keepBehindSec;
+    let pruneIdx = -1;
+    for (let i = activeGopIdx - 1; i >= 0; i--) {
+      if (kfs[i] <= cutoff) {
+        pruneIdx = i;
+        break;
+      }
+    }
+    if (pruneIdx < 0) return 0;
+    const boundary = kfs[pruneIdx];
+    // Trim history entries strictly before the chosen boundary (keep boundary itself)
+    if (pruneIdx > 0) {
+      kfs.splice(0, pruneIdx);
+    }
+    return boundary;
+  }
+
+  #recordVideoKeyframe(ptsSec) {
+    const kfs = this.videoKeyframesSec;
+    if (kfs.length === 0 || ptsSec > kfs[kfs.length - 1] + 0.001) {
+      kfs.push(ptsSec);
+    }
   }
 
   async #watchCatalogLoop() {
@@ -690,17 +1300,42 @@ class BroadcastMseSession {
       }
     } catch (err) {
       if (this.destroyed || !this.isCurrent()) return;
-      // Broadcast closure is handled by following.active becoming undefined.
       if (!this.broadcast.closed.peek()) {
-        this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+        this.#fail(err);
       }
     }
   }
 
+  #videoMimeFor(cfg) {
+    if (!cfg?.codec) return null;
+    if (classifyVideoCodec(cfg.codec) === "unknown") return null;
+    let cmafInit = null;
+    try {
+      cmafInit = parseOptionalCmafInit(cfg);
+    } catch {
+      // Validated when subscribing
+    }
+    const entryType = getVideoSampleEntryType(cfg.codec, cmafInit);
+    const outCodec =
+      entryType === "avc3" && cfg.codec.startsWith("avc1")
+        ? `avc3${cfg.codec.slice(4)}`
+        : entryType === "hev1" && cfg.codec.startsWith("hvc1")
+          ? `hev1${cfg.codec.slice(4)}`
+          : cfg.codec;
+    return `video/mp4; codecs="${outCodec}"`;
+  }
+
+  #audioMimeFor(cfg) {
+    if (!cfg?.codec) return null;
+    const fam = classifyAudioCodec(cfg.codec);
+    if (fam === "unknown") return null;
+    return `audio/mp4; codecs="${fam === "opus" ? "opus" : normalizeAacCodec(cfg.codec)}"`;
+  }
+
   #isVideoSupported(cfg) {
-    const family = classifyVideoCodec(cfg?.codec);
-    if (family === "unknown") return false;
-    const mime = `video/mp4; codecs="${cfg.codec}"`;
+    if (!isSupportedContainer(cfg)) return false;
+    const mime = this.#videoMimeFor(cfg);
+    if (!mime) return false;
     try {
       return this.msInfo.Ctor.isTypeSupported(mime);
     } catch {
@@ -709,10 +1344,9 @@ class BroadcastMseSession {
   }
 
   #isAudioSupported(cfg) {
-    const family = classifyAudioCodec(cfg?.codec);
-    if (family === "unknown") return false;
-    const mimeCodec = family === "opus" ? "opus" : cfg.codec;
-    const mime = `audio/mp4; codecs="${mimeCodec}"`;
+    if (!isSupportedContainer(cfg)) return false;
+    const mime = this.#audioMimeFor(cfg);
+    if (!mime) return false;
     try {
       return this.msInfo.Ctor.isTypeSupported(mime);
     } catch {
@@ -720,61 +1354,180 @@ class BroadcastMseSession {
     }
   }
 
-  #applyCatalog(catalog) {
+  #applyCatalog(catalog, forceRebuild = false) {
     this.catalog = catalog;
     const rawVideo = catalog?.video?.renditions ?? {};
     const rawAudio = catalog?.audio?.renditions ?? {};
 
-    const rankedVideo = CatalogVideo.ranked(rawVideo);
-    const allMetas = rankedVideo
-      .map(([name, cfg]) => ({ ...getRenditionMeta(name, cfg), supported: this.#isVideoSupported(cfg) }))
-      .sort((a, b) => (b.area - a.area) || (b.bitrate - a.bitrate));
+    // H12 fix: exclude disabled (enabled === false) & unrouted cross-broadcast renditions before ranking.
+    const eligibleVideo = {};
+    for (const [id, cfg] of Object.entries(rawVideo)) {
+      if (cfg && cfg.enabled !== false && !cfg.broadcast) eligibleVideo[id] = cfg;
+    }
+    const eligibleAudio = {};
+    for (const [id, cfg] of Object.entries(rawAudio)) {
+      if (cfg && cfg.enabled !== false && !cfg.broadcast) eligibleAudio[id] = cfg;
+    }
 
+    const rankedVideo = CatalogVideo.ranked(eligibleVideo);
+    const allMetas = rankedVideo.map(([name, cfg]) => ({
+      ...getRenditionMeta(name, cfg),
+      supported: this.#isVideoSupported(cfg),
+    }));
     const supportedVideo = allMetas.filter((m) => m.supported);
     this.renditionMetas = supportedVideo;
 
-    const rankedAudio = CatalogAudio.ranked(rawAudio);
+    const rankedAudio = CatalogAudio.ranked(eligibleAudio);
     const bestAudioEntry = rankedAudio.find(([, cfg]) => this.#isAudioSupported(cfg)) ?? null;
 
+    // M8: clear active selections/topology when catalog has unsupported-only or zero playable tracks.
     if (allMetas.length > 0 && supportedVideo.length === 0) {
+      this.#clearActiveTracks();
       this.onState({
         status: "unsupported",
         error: new Error(`Browser MSE cannot decode stream codec (${allMetas[0].codec}).`),
         renditions: [],
+        activeRendition: null,
+        audioConfig: null,
+        isHdr: false,
+        colorLabel: "SDR",
       });
       return;
     }
 
-    this.hasVideoTrack = supportedVideo.length > 0;
-    this.hasAudioTrack = Boolean(bestAudioEntry);
+    if (supportedVideo.length === 0 && !bestAudioEntry) {
+      this.#clearActiveTracks();
+      this.onState({
+        status: "loading",
+        error: null,
+        renditions: [],
+        activeRendition: null,
+        audioConfig: null,
+        isHdr: false,
+        colorLabel: "SDR",
+      });
+      return;
+    }
 
-    // Choose video rendition
+    // L4: when no manual rendition is pinned, Highest mode always chooses the top-ranked supported rendition.
     const manual = this.player.state.manualRendition;
-    let chosenVideo = manual ? supportedVideo.find((m) => m.name === manual) : null;
-    if (!chosenVideo && this.activeVideoName) {
-      chosenVideo = supportedVideo.find((m) => m.name === this.activeVideoName) ?? null;
-    }
-    if (!chosenVideo) {
-      chosenVideo = supportedVideo[0] ?? null;
-    }
+    const chosenVideo = (manual ? supportedVideo.find((m) => m.name === manual) : null) ?? supportedVideo[0] ?? null;
 
     const nextVideoName = chosenVideo?.name ?? null;
+    const nextVideoConfig = chosenVideo?.config ?? null;
     const nextAudioName = bestAudioEntry?.[0] ?? null;
     const nextAudioConfig = bestAudioEntry?.[1] ?? null;
+
+    // L3: preserve in-band bitstream HDR detection across unrelated catalog updates while video decode config is unchanged.
+    const nextVideoKey = chosenVideo ? `${chosenVideo.name}|${videoDecodeKey(chosenVideo.config)}` : null;
+    if (nextVideoKey !== this.detectedVideoKey) {
+      this.detectedVideoColor = null;
+      this.detectedVideoKey = null;
+    }
+    const effectiveColor = mergeColorMetadata(chosenVideo?.color, this.detectedVideoColor);
 
     this.onState({
       renditions: supportedVideo,
       activeRendition: chosenVideo,
       audioConfig: nextAudioConfig,
-      isHdr: Boolean(chosenVideo?.hdr),
-      colorLabel: describeColorSpace(chosenVideo?.color),
+      isHdr: isHdrColor(effectiveColor),
+      colorLabel: describeColorSpace(effectiveColor),
     });
 
-    if (nextVideoName && (nextVideoName !== this.activeVideoName || JSON.stringify(chosenVideo.config) !== JSON.stringify(this.activeVideoConfig))) {
-      this.#startVideoTrack(nextVideoName, chosenVideo.config);
+    if (this.suspendedForPause) {
+      this.activeVideoName = nextVideoName;
+      this.activeVideoConfig = nextVideoConfig;
+      this.activeAudioName = nextAudioName;
+      this.activeAudioConfig = nextAudioConfig;
+      return;
     }
 
-    if (nextAudioName && (nextAudioName !== this.activeAudioName || JSON.stringify(nextAudioConfig) !== JSON.stringify(this.activeAudioConfig))) {
+    this.#reconcileTracks(nextVideoName, nextVideoConfig, nextAudioName, nextAudioConfig, forceRebuild);
+  }
+
+  #clearActiveTracks() {
+    this.#clearRestartTimer();
+    this.#abortTrackRunners();
+    this.#cleanupMediaSource();
+    this.topology = { videoMime: null, audioMime: null };
+    this.hasVideoTrack = false;
+    this.hasAudioTrack = false;
+    this.activeVideoName = null;
+    this.activeVideoConfig = null;
+    this.activeAudioName = null;
+    this.activeAudioConfig = null;
+    this.detectedVideoColor = null;
+    this.detectedVideoKey = null;
+    this.startedPlayback = false;
+  }
+
+  // H4 + H5 + M5 + C1 + L2: check pending topology and decode-only config equality before launching runners.
+  #reconcileTracks(nextVideoName, nextVideoConfig, nextAudioName, nextAudioConfig, forceRebuild = false) {
+    const nextVideoMime = this.#videoMimeFor(nextVideoConfig);
+    const nextAudioMime = this.#audioMimeFor(nextAudioConfig);
+
+    const videoChanged =
+      nextVideoName !== this.activeVideoName ||
+      videoDecodeKey(nextVideoConfig) !== videoDecodeKey(this.activeVideoConfig);
+    const audioChanged =
+      nextAudioName !== this.activeAudioName ||
+      audioDecodeKey(nextAudioConfig) !== audioDecodeKey(this.activeAudioConfig);
+
+    const hadVideo = Boolean(this.topology.videoMime);
+    const hadAudio = Boolean(this.topology.audioMime);
+    const hasVideo = Boolean(nextVideoMime);
+    const hasAudio = Boolean(nextAudioMime);
+
+    const curVideoMime = this.videoSb ? this.videoSb.mimeType : this.topology.videoMime;
+    const curAudioMime = this.audioSb ? this.audioSb.mimeType : this.topology.audioMime;
+
+    const videoNeedsRebuild =
+      hasVideo &&
+      curVideoMime &&
+      nextVideoMime !== curVideoMime &&
+      (!this.videoSb || typeof this.videoSb.sb.changeType !== "function");
+    const audioNeedsRebuild =
+      hasAudio &&
+      curAudioMime &&
+      nextAudioMime !== curAudioMime &&
+      (!this.audioSb || typeof this.audioSb.sb.changeType !== "function");
+
+    const recoveringFromFailure = this.failed && !forceRebuild;
+    const needsMediaSourceRebuild =
+      forceRebuild ||
+      this.failed ||
+      !this.mediaSource ||
+      hadVideo !== hasVideo ||
+      hadAudio !== hasAudio ||
+      videoNeedsRebuild ||
+      audioNeedsRebuild;
+
+    if (recoveringFromFailure) {
+      this.restartTimestamps = [];
+    }
+
+    this.hasVideoTrack = hasVideo;
+    this.hasAudioTrack = hasAudio;
+    this.activeVideoName = nextVideoName;
+    this.activeVideoConfig = nextVideoConfig;
+    this.activeAudioName = nextAudioName;
+    this.activeAudioConfig = nextAudioConfig;
+
+    if (needsMediaSourceRebuild) {
+      this.#initMediaSourceForTopology(nextVideoMime, nextAudioMime);
+      if (nextVideoName && nextVideoConfig) {
+        this.#startVideoTrack(nextVideoName, nextVideoConfig);
+      }
+      if (nextAudioName && nextAudioConfig) {
+        this.#startAudioTrack(nextAudioName, nextAudioConfig);
+      }
+      return;
+    }
+
+    if (videoChanged && nextVideoName && nextVideoConfig) {
+      this.#startVideoTrack(nextVideoName, nextVideoConfig);
+    }
+    if (audioChanged && nextAudioName && nextAudioConfig) {
       this.#startAudioTrack(nextAudioName, nextAudioConfig);
     }
   }
@@ -783,21 +1536,98 @@ class BroadcastMseSession {
     const chosen = manualName
       ? this.renditionMetas.find((m) => m.name === manualName)
       : this.renditionMetas[0];
-    if (!chosen || chosen.name === this.activeVideoName) return;
+    if (!chosen || (chosen.name === this.activeVideoName && !this.failed)) return;
+    this.detectedVideoColor = null;
+    this.detectedVideoKey = null;
     this.onState({
       activeRendition: chosen,
       isHdr: chosen.hdr,
       colorLabel: describeColorSpace(chosen.color),
     });
-    this.#startVideoTrack(chosen.name, chosen.config);
+    if (this.suspendedForPause) {
+      this.activeVideoName = chosen.name;
+      this.activeVideoConfig = chosen.config;
+      return;
+    }
+    this.#reconcileTracks(chosen.name, chosen.config, this.activeAudioName, this.activeAudioConfig);
+  }
+
+  // H2 + H1 + M1 recovery: cleanly rebuild MediaSource + restart both tracks with progressive backoff
+  // so corrupt frames early in 2s-4s GOPs wait for the next clean GOP instead of exhausting retries immediately.
+  #restartFromActiveCatalog(reasonErr = null) {
+    if (this.destroyed || !this.isCurrent()) return false;
+    const now = performance.now();
+    this.restartTimestamps = this.restartTimestamps.filter((t) => now - t < MAX_RESTARTS_WINDOW_MS);
+    const attemptIdx = this.restartTimestamps.length;
+    if (attemptIdx >= MAX_RESTARTS_IN_WINDOW) {
+      if (reasonErr) {
+        this.#fail(reasonErr);
+      }
+      return false;
+    }
+    this.restartTimestamps.push(now);
+    const delayMs = RESTART_BACKOFF_MS[Math.min(attemptIdx, RESTART_BACKOFF_MS.length - 1)] ?? 0;
+
+    if (delayMs <= 0) {
+      this.#reconcileTracks(
+        this.activeVideoName,
+        this.activeVideoConfig,
+        this.activeAudioName,
+        this.activeAudioConfig,
+        true
+      );
+      return true;
+    }
+
+    this.#clearRestartTimer();
+    this.#abortTrackRunners();
+    this.#cleanupMediaSource();
+    this.epochGen++;
+    this.onState({ status: "loading", error: null });
+    this.restartTimer = window.setTimeout(() => {
+      this.restartTimer = null;
+      if (this.destroyed || !this.isCurrent() || this.suspendedForPause || this.failed) return;
+      this.#reconcileTracks(
+        this.activeVideoName,
+        this.activeVideoConfig,
+        this.activeAudioName,
+        this.activeAudioConfig,
+        true
+      );
+    }, delayMs);
+    return true;
+  }
+
+  // H4: audio-only same-group rewind rebuilds MediaSource in-place without re-subscribing to the same group.
+  #rebuildMediaSourceForAudioRewind() {
+    if (this.destroyed || !this.isCurrent() || this.hasVideoTrack || !this.topology.audioMime) {
+      return null;
+    }
+    const now = performance.now();
+    this.restartTimestamps = this.restartTimestamps.filter((t) => now - t < MAX_RESTARTS_WINDOW_MS);
+    if (this.restartTimestamps.length >= MAX_RESTARTS_IN_WINDOW) {
+      this.#fail(new Error("Audio timeline reset"));
+      return null;
+    }
+    this.restartTimestamps.push(now);
+    return this.#initMediaSourceForTopology(null, this.topology.audioMime, { keepRunners: true });
   }
 
   #startVideoTrack(renditionName, config) {
     this.videoRunnerAbort?.abort();
     const ac = new AbortController();
     this.videoRunnerAbort = ac;
-    this.activeVideoName = renditionName;
-    this.activeVideoConfig = config;
+    const myVideoGen = ++this.videoGen;
+    const myEpochGen = this.epochGen;
+
+    let cmafInit = null;
+    try {
+      cmafInit = parseOptionalCmafInit(config);
+    } catch (err) {
+      this.#fail(err);
+      return;
+    }
+    const cmafTimingMap = new WeakMap();
 
     const trackName = resolveTrackName(config, renditionName);
     const delay = {
@@ -810,11 +1640,11 @@ class BroadcastMseSession {
 
     let consumer;
     try {
-      const format = createContainerFormat(config, "video");
+      const format = createContainerFormat(config, "video", cmafInit, cmafTimingMap);
       consumer = new ContainerConsumer(sub, { format, delay });
     } catch (err) {
       sub.close();
-      this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+      this.#fail(err);
       return;
     }
 
@@ -823,115 +1653,75 @@ class BroadcastMseSession {
       sub.close();
     }, { once: true });
 
-    this.#runVideoLoop(consumer, config, ac.signal);
+    const isRunnerValid = () =>
+      !ac.signal.aborted &&
+      !this.destroyed &&
+      this.isCurrent() &&
+      myVideoGen === this.videoGen &&
+      myEpochGen === this.epochGen;
+
+    this.#runVideoLoop(consumer, renditionName, config, cmafInit, cmafTimingMap, isRunnerValid);
   }
 
-  async #ensureVideoSourceBuffer(initResult) {
-    const ms = await this.msOpenPromise;
-    if (this.destroyed || !this.isCurrent() || ms.readyState !== "open") return null;
-
-    if (!this.videoSb) {
-      const sb = ms.addSourceBuffer(initResult.mimeType);
-      sb.mode = "segments";
-      this.videoSb = new QueuedSourceBuffer(ms, sb, this.video, initResult.mimeType);
-      this.videoSb.onError = (err) => {
-        if (!this.destroyed && this.isCurrent()) {
-          this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
-        }
-      };
-    } else if (this.videoSb.mimeType !== initResult.mimeType) {
-      if (typeof this.videoSb.sb.changeType === "function") {
-        await this.videoSb.changeType(initResult.mimeType);
-      } else {
-        // Fallback: browsers without changeType need a clean MediaSource reset on codec change
-        this.#resetEpoch();
-        return this.#ensureVideoSourceBuffer(initResult);
-      }
-    }
-    await this.videoSb.append(initResult.initSegment);
-    return this.videoSb;
-  }
-
-  async #ensureAudioSourceBuffer(initResult) {
-    const ms = await this.msOpenPromise;
-    if (this.destroyed || !this.isCurrent() || ms.readyState !== "open") return null;
-
-    if (!this.audioSb) {
-      const sb = ms.addSourceBuffer(initResult.mimeType);
-      sb.mode = "segments";
-      this.audioSb = new QueuedSourceBuffer(ms, sb, this.video, initResult.mimeType);
-      this.audioSb.onError = (err) => {
-        if (!this.destroyed && this.isCurrent()) {
-          this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
-        }
-      };
-    } else if (this.audioSb.mimeType !== initResult.mimeType) {
-      if (typeof this.audioSb.sb.changeType === "function") {
-        await this.audioSb.changeType(initResult.mimeType);
-      }
-    }
-    await this.audioSb.append(initResult.initSegment);
-    return this.audioSb;
-  }
-
-  #resetEpoch() {
-    this.baseTimeUs = null;
-    this.pendingAudioBeforeAnchor = [];
-    this.startedPlayback = false;
-    this.firstFrameAt = 0;
-    this.videoSeq = 1;
-    this.audioSeq = 1;
-    if (this.#audioState) {
-      this.#audioState.initSent = false;
-      this.#audioState.nextSamplePos = null;
-      this.#audioState.batch = [];
-    }
-    this.#initMediaSource();
-  }
-
-  async #runVideoLoop(consumer, config, signal) {
+  async #runVideoLoop(consumer, renditionName, config, cmafInit, cmafTimingMap, isRunnerValid) {
     const family = classifyVideoCodec(config.codec);
-    const nominalDurUs = config.framerate && config.framerate > 0
+    const preferAnnexB = !config.description && !cmafInit;
+    const hasExplicitFramerate = Boolean(config.framerate && config.framerate > 0);
+    const nominalDurUs = hasExplicitFramerate
       ? Math.round(1_000_000 / config.framerate)
       : 33_333;
-    const hasOutOfBandDesc = Boolean(config.description);
+    const scheduler = new VideoDecodeScheduler({
+      nominalDurUs,
+      hasExplicitFramerate,
+      explicitReorder: (config.reorder ?? 0) > 0,
+    });
 
     let awaitingKeyframe = true;
+    let joinKeyframePtsUs = null;
     let initSent = false;
-    let pending = null; // 1-frame lookahead for exact frame duration
-    let lastDtsUs = null;
+    let sampleEntryType = getVideoSampleEntryType(config.codec, cmafInit);
+    let naluLengthSize = 4;
+    let lastKeyframePtsUs = null;
 
-    const flushPending = async (durationUs) => {
-      if (!pending || !this.videoSb || signal.aborted || this.destroyed) return;
-      const frame = pending;
-      pending = null;
-      const seg = buildMediaSegment({
-        sequenceNumber: this.videoSeq++,
-        trackId: 1,
-        baseDecodeTime: frame.dtsUs,
-        samples: [{
-          data: frame.data,
-          duration: Math.max(1000, Math.min(2_000_000, Math.round(durationUs))),
-          flags: frame.keyframe ? SAMPLE_FLAGS_SYNC : SAMPLE_FLAGS_NON_SYNC,
-          cto: frame.ctoUs,
-        }],
-      });
-      await this.videoSb.append(seg);
-      this.videoFramesAppended++;
-      this.videoSb.maybePrune();
-      if (!this.firstFrameAt) this.firstFrameAt = performance.now();
-      this.tickPlayback(false);
+    const emitReadyFrames = async (readyList) => {
+      for (const f of readyList) {
+        if (!isRunnerValid() || !this.videoSb) return;
+        const seg = buildMediaSegment({
+          sequenceNumber: this.videoSeq++,
+          trackId: 1,
+          baseDecodeTime: f.dtsUs,
+          samples: [{
+            data: f.data,
+            duration: Math.max(1000, Math.min(2_000_000, Math.round(f.durationUs))),
+            flags: f.keyframe ? SAMPLE_FLAGS_SYNC : SAMPLE_FLAGS_NON_SYNC,
+            cto: f.ctoUs,
+          }],
+        });
+        await this.videoSb.append(seg, isRunnerValid);
+        if (!isRunnerValid()) return;
+        this.videoFramesAppended++;
+        if (f.keyframe) {
+          this.#recordVideoKeyframe(f.relPtsUs / 1_000_000);
+        }
+        this.videoSb.maybePrune(isRunnerValid);
+        if (!this.firstFrameAt) this.firstFrameAt = performance.now();
+        this.tickPlayback(false);
+      }
     };
 
     try {
+      const ready = await this.buffersReadyPromise;
+      if (!ready || !isRunnerValid()) return;
+
       for (;;) {
         const item = await consumer.next();
-        if (!item || signal.aborted || this.destroyed || !this.isCurrent()) break;
+        if (!item || !isRunnerValid()) break;
 
         if (item.kind === "gap" || item.kind === "end") {
-          await flushPending(nominalDurUs);
+          await emitReadyFrames(scheduler.flush());
+          scheduler.reset();
           awaitingKeyframe = true;
-          lastDtsUs = null;
+          joinKeyframePtsUs = null;
           continue;
         }
 
@@ -944,28 +1734,39 @@ class BroadcastMseSession {
 
         const ptsUs = Math.round(frame.timestamp.asMicros());
 
-        // Establish shared A/V timeline anchor on first video keyframe
+        // H2 (open-GOP): discard RASL leading B-frames displaying before the keyframe we joined on.
+        if (awaitingKeyframe) {
+          joinKeyframePtsUs = ptsUs;
+        } else if (frame.keyframe) {
+          joinKeyframePtsUs = null;
+        } else if (joinKeyframePtsUs !== null && ptsUs < joinKeyframePtsUs) {
+          continue;
+        }
+
+        // H2 fix: detect clock restart against recent keyframes (handles 0 -> 90m -> 0!)
+        if (frame.keyframe && lastKeyframePtsUs !== null && ptsUs < lastKeyframePtsUs - 500_000) {
+          this.#restartFromActiveCatalog(new Error("Publisher timeline reset"));
+          return;
+        }
+        if (frame.keyframe) {
+          lastKeyframePtsUs = ptsUs;
+        }
+
+        const cmafTiming = cmafTimingMap.get(frame.payload);
+
+        // Establish shared A/V timeline anchor on first video keyframe (for CMAF B-frames, anchor on min(pts, dts) so dts >= 0!)
         if (this.baseTimeUs === null) {
-          this.baseTimeUs = ptsUs;
-          this.#flushPendingAudioAfterAnchor();
-        } else if (ptsUs < this.baseTimeUs - 5_000_000) {
-          // Publisher clock jumped backwards dramatically (e.g., encoder restart without re-announce)
-          pending = null;
-          initSent = false;
-          lastDtsUs = null;
-          this.#resetEpoch();
-          this.baseTimeUs = ptsUs;
+          this.baseTimeUs = cmafTiming ? Math.min(ptsUs, cmafTiming.dtsUs) : ptsUs;
+          this.activeAudioRunner?.onAnchorReady();
+        } else if (ptsUs < this.baseTimeUs - 500_000) {
+          this.#restartFromActiveCatalog(new Error("Video timeline moved before session anchor"));
+          return;
         }
 
         const relPtsUs = Math.max(0, ptsUs - this.baseTimeUs);
-
-        // Normalize bitstream to ISOBMFF sample format
-        let sampleData = frame.payload;
-        if (family === "av1") {
-          sampleData = sanitizeAv1Sample(sampleData);
-        } else if (family === "hevc" || family === "h264") {
-          sampleData = normalizeNaluSample(sampleData, family, hasOutOfBandDesc);
-        }
+        const trueDtsUs = cmafTiming ? Math.max(0, cmafTiming.dtsUs - this.baseTimeUs) : null;
+        const explicitDurUs = cmafTiming?.durationUs
+          || (frame.duration ? Math.round(frame.duration.asMicros()) : 0);
 
         if (!initSent) {
           const initResult = buildVideoInitSegment({
@@ -979,52 +1780,64 @@ class BroadcastMseSession {
             displayAspectHeight: config.displayAspectHeight,
             color: config.color,
             firstKeyframe: frame.payload,
+            cmafInit,
           });
-          const sb = await this.#ensureVideoSourceBuffer(initResult);
-          if (!sb || signal.aborted || this.destroyed) break;
+          if (!isRunnerValid() || !this.videoSb) return;
+          sampleEntryType = initResult.sampleEntryType;
+          naluLengthSize = initResult.naluLengthSize;
+
+          if (initResult.color) {
+            this.detectedVideoColor = initResult.color;
+            this.detectedVideoKey = `${renditionName}|${videoDecodeKey(config)}`;
+            if (!this.player.state.isHdr && isHdrColor(initResult.color)) {
+              this.onState({ isHdr: true, colorLabel: describeColorSpace(initResult.color) });
+            }
+          }
+
+          if (this.videoSb.mimeType !== initResult.mimeType) {
+            await this.videoSb.changeType(initResult.mimeType, isRunnerValid);
+          }
+          await this.videoSb.append(initResult.initSegment, isRunnerValid);
+          if (!isRunnerValid()) return;
           initSent = true;
         }
 
+        // Normalize bitstream to ISOBMFF sample format (M3: policy keyed on sampleEntryType; L4: prefer Annex-B if no desc)
+        let sampleData = frame.payload;
+        if (family === "av1") {
+          sampleData = sanitizeAv1Sample(sampleData);
+        } else if (family === "hevc" || family === "h264") {
+          sampleData = normalizeNaluSample(sampleData, family, sampleEntryType, naluLengthSize, preferAnnexB);
+        }
+
+        const wasAwaitingKeyframe = awaitingKeyframe;
         awaitingKeyframe = false;
 
-        // Compute monotonic DTS + signed CTS offset (handles both bf=0 and B-frame streams)
-        let dtsUs;
-        if (lastDtsUs === null) {
-          dtsUs = relPtsUs;
-        } else if (relPtsUs > lastDtsUs) {
-          dtsUs = relPtsUs;
-        } else {
-          dtsUs = lastDtsUs + nominalDurUs;
-        }
-        const ctoUs = relPtsUs - dtsUs;
-
-        if (pending) {
-          const delta = dtsUs - pending.dtsUs;
-          const durUs = delta > 1000 && delta <= 2_000_000 ? delta : nominalDurUs;
-          await flushPending(durUs);
-        }
-
-        lastDtsUs = dtsUs;
-        pending = {
+        const readyFrames = scheduler.push({
           data: sampleData,
-          dtsUs,
-          ctoUs,
+          relPtsUs,
+          trueDtsUs,
+          explicitDurUs,
           keyframe: frame.keyframe,
-        };
+          isJoinKeyframe: wasAwaitingKeyframe && frame.keyframe,
+        });
+        await emitReadyFrames(readyFrames);
+      }
 
-        // If frame already carries explicit duration (e.g. CMAF), emit immediately
-        if (frame.duration) {
-          const d = Math.round(frame.duration.asMicros());
-          if (d > 0) {
-            await flushPending(d);
-          }
-        }
-      }
-      await flushPending(nominalDurUs);
+      await emitReadyFrames(scheduler.flush());
     } catch (err) {
-      if (!signal.aborted && !this.destroyed && this.isCurrent()) {
-        this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+      if (err?.name === "StaleOperationError" || !isRunnerValid()) return;
+      const msg = String(err?.message || err || "");
+      // H2: recover cleanly if ContainerConsumer rejects a publisher timestamp rewind
+      if (/below the previous group start|rewind|backwards/i.test(msg)) {
+        this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(msg));
+        return;
       }
+      // H1: attempt single coordinated recovery on SourceBuffer error, else surface error
+      if (/SourceBuffer/i.test(msg)) {
+        if (this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(msg))) return;
+      }
+      this.#fail(err instanceof Error ? err : new Error(msg));
     }
   }
 
@@ -1032,8 +1845,17 @@ class BroadcastMseSession {
     this.audioRunnerAbort?.abort();
     const ac = new AbortController();
     this.audioRunnerAbort = ac;
-    this.activeAudioName = renditionName;
-    this.activeAudioConfig = config;
+    const myAudioGen = ++this.audioGen;
+    const myEpochGen = this.epochGen;
+
+    let cmafInit = null;
+    try {
+      cmafInit = parseOptionalCmafInit(config);
+    } catch (err) {
+      this.#fail(err);
+      return;
+    }
+    const cmafTimingMap = new WeakMap();
 
     const trackName = resolveTrackName(config, renditionName);
     const warmup = config.warmup ? Duration.millis(config.warmup) : Duration.ZERO;
@@ -1047,11 +1869,11 @@ class BroadcastMseSession {
 
     let consumer;
     try {
-      const format = createContainerFormat(config, "audio");
+      const format = createContainerFormat(config, "audio", cmafInit, cmafTimingMap);
       consumer = new ContainerConsumer(sub, { format, delay, warmup });
     } catch (err) {
       sub.close();
-      this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+      this.#fail(err);
       return;
     }
 
@@ -1060,168 +1882,273 @@ class BroadcastMseSession {
       sub.close();
     }, { once: true });
 
-    this.#runAudioLoop(consumer, config, ac.signal);
+    this.#runAudioLoop(consumer, config, cmafInit, ac.signal, myAudioGen, myEpochGen);
   }
 
-  #audioState = null;
+  async #runAudioLoop(consumer, config, cmafInit, abortSignal, myAudioGen, initialEpochGen) {
+    let myEpochGen = initialEpochGen;
+    const isRunnerValid = () =>
+      !abortSignal.aborted &&
+      !this.destroyed &&
+      this.isCurrent() &&
+      myAudioGen === this.audioGen &&
+      myEpochGen === this.epochGen;
+    const family = classifyAudioCodec(config.codec);
+    const hasExplicitAudioDesc = Boolean(config.description || cmafInit?.description);
+    let initResult = hasExplicitAudioDesc || family !== "aac"
+      ? buildAudioInitSegment({
+          trackId: 1,
+          codec: config.codec,
+          description: config.description,
+          sampleRate: config.sampleRate,
+          numberOfChannels: config.numberOfChannels,
+          bitrate: config.bitrate,
+          cmafInit,
+        })
+      : null;
 
-  async #runAudioLoop(consumer, config, signal) {
-    const initResult = buildAudioInitSegment({
-      trackId: 1,
-      codec: config.codec,
-      description: config.description,
-      sampleRate: config.sampleRate,
-      numberOfChannels: config.numberOfChannels,
-      bitrate: config.bitrate,
-    });
+    const computeAacSamples = (res) => {
+      let samples = 1024;
+      if (res && res.family === "aac" && res.ascBytes) {
+        try {
+          const parsed = CatalogAac.parseConfig(res.ascBytes);
+          if (parsed?.frameSamples && parsed.coreSampleRate > 0) {
+            samples = Math.round((parsed.frameSamples * res.timescale) / parsed.coreSampleRate);
+          }
+        } catch {
+          // Keep 1024 fallback
+        }
+      }
+      return samples;
+    };
 
-    const aacFrameSamples = initResult.family === "aac" ? aacSamplesPerFrame(initResult.ascBytes) : 0;
-    const timescale = initResult.timescale;
+    let aacParsedSamples = computeAacSamples(initResult);
+    let lastAcceptedAudioPtsUs = null;
 
-    const state = {
-      initResult,
+    // H11 fix: per-runner pre-anchor queue & serialized state (never shared across audio codec switches!)
+    const runner = {
       initSent: false,
       nextSamplePos: null,
       batch: [],
       batchBaseSample: 0,
-      signal,
-      aacFrameSamples,
-      timescale,
+      pendingBeforeAnchor: [],
       chain: Promise.resolve(),
+      onAnchorReady: () => {},
     };
-    this.#audioState = state;
+    this.activeAudioRunner = runner;
 
     const flushBatch = async () => {
-      if (state.batch.length === 0 || !this.audioSb || signal.aborted || this.destroyed) return;
-      const samples = state.batch;
-      const baseSample = state.batchBaseSample;
-      state.batch = [];
+      if (runner.batch.length === 0 || !this.audioSb || !isRunnerValid()) return;
+      const samples = runner.batch;
+      const baseSample = runner.batchBaseSample;
+      runner.batch = [];
       const seg = buildMediaSegment({
         sequenceNumber: this.audioSeq++,
         trackId: 1,
         baseDecodeTime: baseSample,
         samples,
       });
-      await this.audioSb.append(seg);
+      await this.audioSb.append(seg, isRunnerValid);
+      if (!isRunnerValid()) return;
       this.audioFramesAppended += samples.length;
-      this.audioSb.maybePrune();
+      this.audioSb.maybePrune(isRunnerValid);
       if (!this.firstFrameAt) this.firstFrameAt = performance.now();
       this.tickPlayback(false);
     };
 
-    const appendDecodedAudioFrame = async (payload, ptsUs) => {
-      if (signal.aborted || this.destroyed || this.baseTimeUs === null) return;
-      if (!state.initSent) {
-        const sb = await this.#ensureAudioSourceBuffer(state.initResult);
-        if (!sb || signal.aborted || this.destroyed) return;
-        state.initSent = true;
+    const appendDecodedAudioFrame = async (payload, ptsUs, frameDurUs) => {
+      if (!isRunnerValid() || !this.audioSb || this.baseTimeUs === null) return;
+
+      // H3: defer AAC init when description is absent so ADTS header / HE-AAC profile can build exact ASC
+      if (!initResult) {
+        initResult = buildAudioInitSegment({
+          trackId: 1,
+          codec: config.codec,
+          description: config.description,
+          sampleRate: config.sampleRate,
+          numberOfChannels: config.numberOfChannels,
+          bitrate: config.bitrate,
+          cmafInit,
+          firstFrame: payload,
+        });
+        aacParsedSamples = computeAacSamples(initResult);
       }
 
-      const relUs = ptsUs - this.baseTimeUs;
-      if (relUs < -40_000) return; // Drop pre-keyframe audio
-      const clampedRelUs = Math.max(0, relUs);
+      const timescale = initResult.timescale;
 
-      const data = state.initResult.family === "aac" ? sanitizeAacSample(payload) : payload;
-      const durSamples = state.initResult.family === "opus"
-        ? opusPacketSamples(data)
-        : state.aacFrameSamples;
+      // M1 fix: split concatenated ADTS FIRST, then filter individual access units against baseTimeUs!
+      const units = initResult.family === "aac" ? extractAacAccessUnits(payload) : [payload];
+      if (units.length === 0) return;
 
-      const targetSample = Math.round((clampedRelUs * timescale) / 1_000_000);
-      const toleranceSamples = Math.round(timescale * 0.05); // 50ms drift threshold
+      const toleranceSamples = Math.round(timescale * 0.005);
+      let unitPtsUs = ptsUs;
 
-      if (state.nextSamplePos === null || Math.abs(targetSample - state.nextSamplePos) > toleranceSamples) {
-        await flushBatch();
-        state.nextSamplePos = targetSample;
-      }
+      for (let i = 0; i < units.length; i++) {
+        const unit = units[i];
+        let durSamples;
+        if (units.length === 1 && frameDurUs > 0) {
+          durSamples = Math.max(1, Math.round((frameDurUs * timescale) / 1_000_000));
+        } else if (initResult.family === "opus") {
+          durSamples = opusPacketSamples(unit);
+        } else {
+          durSamples = aacParsedSamples;
+        }
+        const unitDurUs = Math.round((durSamples * 1_000_000) / timescale);
 
-      if (state.batch.length === 0) {
-        state.batchBaseSample = state.nextSamplePos;
-      }
-      state.batch.push({
-        data,
-        duration: durSamples,
-        flags: SAMPLE_FLAGS_SYNC,
-      });
-      state.nextSamplePos += durSamples;
+        // H4 fix: detect backward clock jumps after audio startup (covers audio-only same-group restarts!)
+        if (lastAcceptedAudioPtsUs !== null && unitPtsUs < lastAcceptedAudioPtsUs - 500_000) {
+          if (!this.hasVideoTrack) {
+            runner.batch = [];
+            runner.batchBaseSample = 0;
+            const nextEpoch = this.#rebuildMediaSourceForAudioRewind();
+            if (nextEpoch === null) return;
+            myEpochGen = nextEpoch;
+            runner.initSent = false;
+            runner.nextSamplePos = null;
+            lastAcceptedAudioPtsUs = null;
+            const ready = await this.buffersReadyPromise;
+            if (!ready || !isRunnerValid() || !this.audioSb) return;
+            this.baseTimeUs = unitPtsUs;
+          } else {
+            this.#restartFromActiveCatalog(new Error("Audio timeline reset"));
+            return;
+          }
+        }
 
-      if (state.batch.length >= AUDIO_BATCH_SIZE) {
-        await flushBatch();
+        // H10 + M1: discard individual access units starting before baseTimeUs (never clamping to 0!)
+        const unitRelUs = unitPtsUs - this.baseTimeUs;
+        if (unitRelUs < 0) {
+          unitPtsUs += unitDurUs;
+          continue;
+        }
+
+        if (!runner.initSent) {
+          if (this.audioSb.mimeType !== initResult.mimeType) {
+            await this.audioSb.changeType(initResult.mimeType, isRunnerValid);
+          }
+          await this.audioSb.append(initResult.initSegment, isRunnerValid);
+          if (!isRunnerValid()) return;
+          runner.initSent = true;
+        }
+
+        const targetSample = Math.round((unitRelUs * timescale) / 1_000_000);
+        if (runner.nextSamplePos === null || Math.abs(targetSample - runner.nextSamplePos) > toleranceSamples) {
+          await flushBatch();
+          runner.nextSamplePos = targetSample;
+        }
+
+        if (runner.batch.length === 0) {
+          runner.batchBaseSample = runner.nextSamplePos;
+        }
+        runner.batch.push({
+          data: unit,
+          duration: durSamples,
+          flags: SAMPLE_FLAGS_SYNC,
+        });
+        runner.nextSamplePos += durSamples;
+        lastAcceptedAudioPtsUs = unitPtsUs;
+        unitPtsUs += unitDurUs;
+
+        if (runner.batch.length >= AUDIO_BATCH_SIZE) {
+          await flushBatch();
+        }
       }
     };
 
     const enqueueAudioOp = (fn) => {
-      state.chain = state.chain.then(fn, fn);
-      return state.chain;
+      const next = runner.chain.then(fn);
+      // Keep chain alive after rejection so subsequent cleanup doesn't hang, while surfacing errors to caller
+      runner.chain = next.catch(() => {});
+      return next;
     };
 
-    state.enqueueFrame = (payload, ptsUs) => enqueueAudioOp(() => appendDecodedAudioFrame(payload, ptsUs));
-    state.enqueueFlush = () => enqueueAudioOp(() => flushBatch());
-    state.enqueueGap = () => enqueueAudioOp(async () => {
-      await flushBatch();
-      state.nextSamplePos = null;
-    });
+    runner.onAnchorReady = () => {
+      if (!isRunnerValid() || runner.pendingBeforeAnchor.length === 0) return;
+      const queued = runner.pendingBeforeAnchor.splice(0);
+      enqueueAudioOp(async () => {
+        for (const item of queued) {
+          if (!isRunnerValid()) return;
+          await appendDecodedAudioFrame(item.payload, item.ptsUs, item.frameDurUs);
+        }
+        await flushBatch();
+      }).catch((err) => {
+        if (err?.name !== "StaleOperationError" && isRunnerValid()) {
+          this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    };
 
     try {
+      const ready = await this.buffersReadyPromise;
+      if (!ready || !isRunnerValid()) return;
+
       for (;;) {
         const item = await consumer.next();
-        if (!item || signal.aborted || this.destroyed || !this.isCurrent()) break;
+        if (!item || !isRunnerValid()) break;
 
         if (item.kind === "gap" || item.kind === "end") {
-          await state.enqueueGap();
+          await enqueueAudioOp(async () => {
+            await flushBatch();
+            runner.nextSamplePos = null;
+          });
           continue;
         }
 
         const { frame } = item;
         if (!frame.payload || frame.payload.byteLength === 0) continue;
         const ptsUs = Math.round(frame.timestamp.asMicros());
+        const frameDurUs = frame.duration ? Math.round(frame.duration.asMicros()) : 0;
 
         if (this.baseTimeUs === null) {
           if (!this.hasVideoTrack) {
             this.baseTimeUs = ptsUs;
           } else {
-            this.pendingAudioBeforeAnchor.push({ payload: frame.payload, ptsUs });
-            // Bound pre-anchor queue to ~2 seconds (~100 frames)
-            if (this.pendingAudioBeforeAnchor.length > 100) {
-              this.pendingAudioBeforeAnchor.shift();
+            runner.pendingBeforeAnchor.push({ payload: frame.payload, ptsUs, frameDurUs });
+            if (runner.pendingBeforeAnchor.length > 100) {
+              runner.pendingBeforeAnchor.shift();
             }
             continue;
           }
         }
 
-        await state.enqueueFrame(frame.payload, ptsUs);
+        await enqueueAudioOp(() => appendDecodedAudioFrame(frame.payload, ptsUs, frameDurUs));
       }
-      await state.enqueueFlush();
+
+      await enqueueAudioOp(() => flushBatch());
     } catch (err) {
-      if (!signal.aborted && !this.destroyed && this.isCurrent()) {
-        this.onState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+      if (err?.name === "StaleOperationError" || !isRunnerValid()) return;
+      const msg = String(err?.message || err || "");
+      if (/below the previous group start|rewind|backwards|SourceBuffer/i.test(msg)) {
+        if (this.#restartFromActiveCatalog(err instanceof Error ? err : new Error(msg))) return;
+      }
+      this.#fail(err instanceof Error ? err : new Error(msg));
+    } finally {
+      if (this.activeAudioRunner === runner) {
+        this.activeAudioRunner = null;
       }
     }
   }
 
-  #flushPendingAudioAfterAnchor() {
-    const state = this.#audioState;
-    if (!state || !state.enqueueFrame || this.pendingAudioBeforeAnchor.length === 0) return;
-    const queued = this.pendingAudioBeforeAnchor.splice(0);
-    for (const item of queued) {
-      state.enqueueFrame(item.payload, item.ptsUs);
+  // H6 fix: true multi-range A/V intersection; never invents playable media across gaps or disjoint A/V.
+  getCommonBufferedRanges() {
+    const vRanges = this.videoSb ? this.videoSb.getBufferedRanges() : [];
+    const aRanges = this.audioSb ? this.audioSb.getBufferedRanges() : [];
+    if (this.hasVideoTrack && this.hasAudioTrack) {
+      if (vRanges.length === 0 || aRanges.length === 0) return [];
+      return intersectRanges(vRanges, aRanges);
     }
-    state.enqueueFlush();
+    return this.hasVideoTrack ? vRanges : aRanges;
   }
 
   getCommonBuffered() {
-    const v = this.videoSb?.getBufferedRange();
-    const a = this.audioSb?.getBufferedRange();
-    if (v && a) {
-      const start = Math.max(v.start, a.start);
-      const end = Math.min(v.end, a.end);
-      if (end > start) return { start, end };
-      return v;
-    }
-    return v || a || null;
+    const ranges = this.getCommonBufferedRanges();
+    if (ranges.length === 0) return null;
+    const newest = ranges[ranges.length - 1];
+    return { start: newest[0], end: newest[1] };
   }
 
   tickPlayback(fromWaiting) {
-    if (this.destroyed || !this.isCurrent()) return;
+    if (this.destroyed || !this.isCurrent() || this.suspendedForPause || this.failed) return;
     const common = this.getCommonBuffered();
     if (!common) return;
 
@@ -1233,14 +2160,20 @@ class BroadcastMseSession {
       if (!ready) return;
 
       this.startedPlayback = true;
-      const startPos = Math.max(common.start, common.end - this.targetLatencySec);
+      const rawStart = common.end - this.targetLatencySec;
+      const startPos = Math.min(Math.max(common.start, rawStart), Math.max(common.start, common.end - 0.05));
       try {
         this.video.currentTime = startPos;
       } catch {
         // Ignore
       }
       this.onState({ status: "live", error: null });
-      this.#attemptPlay();
+      // M3: respect explicit user pause across MediaSource rebuilds
+      if (!this.userPaused) {
+        this.#attemptPlay();
+      } else {
+        this.#schedulePauseSuspend();
+      }
       return;
     }
 
@@ -1249,24 +2182,26 @@ class BroadcastMseSession {
     const ct = this.video.currentTime;
     const now = performance.now();
 
-    // 2. Recover from gaps in buffered ranges
-    const ranges = this.video.buffered;
-    if (ranges && ranges.length > 0) {
-      if (ct < ranges.start(0) - 0.05) {
+    // M2 fix: duration-aware gap recovery strictly inside the next playable common range!
+    const ranges = this.getCommonBufferedRanges();
+    if (ranges.length > 0) {
+      const safeTargetIn = (s, e) => s + Math.min(0.02, (e - s) / 2);
+      if (ct < ranges[0][0] - 0.05) {
         try {
-          this.video.currentTime = ranges.start(0) + 0.02;
+          this.video.currentTime = safeTargetIn(ranges[0][0], ranges[0][1]);
         } catch {
           // Ignore
         }
         return;
       }
-      if (fromWaiting || this.video.readyState < 3) {
+      const insidePlayable = ranges.some(([s, e]) => ct >= s - 0.01 && ct <= e - 0.04);
+      if (fromWaiting || this.video.readyState < 3 || !insidePlayable) {
         if (!this.waitingSince) this.waitingSince = now;
         if (now - this.waitingSince > 350) {
           for (let i = 0; i < ranges.length; i++) {
-            if (ranges.start(i) > ct + 0.04) {
+            if (ranges[i][0] > ct) {
               try {
-                this.video.currentTime = ranges.start(i) + 0.02;
+                this.video.currentTime = safeTargetIn(ranges[i][0], ranges[i][1]);
                 this.waitingSince = 0;
               } catch {
                 // Ignore
@@ -1280,11 +2215,15 @@ class BroadcastMseSession {
       }
     }
 
-    // 3. Gentle live-edge pacing (native 1.0x inside healthy band, 1.04x gentle catch-up, seek if >4s behind)
+    // 3. Gentle live-edge pacing (native 1.0x inside healthy band, 1.04x gentle catch-up, clamped seek if >4s behind)
     const latency = common.end - ct;
     if (latency > this.targetLatencySec + 3.0) {
+      const target = Math.min(
+        Math.max(common.start, common.end - this.targetLatencySec),
+        Math.max(common.start, common.end - 0.05)
+      );
       try {
-        this.video.currentTime = Math.max(common.start, common.end - this.targetLatencySec);
+        this.video.currentTime = target;
         this.video.playbackRate = 1.0;
       } catch {
         // Ignore
@@ -1299,22 +2238,40 @@ class BroadcastMseSession {
   }
 
   async #attemptPlay() {
+    const myEpoch = this.epochGen;
     try {
       await this.video.play();
+      if (this.destroyed || !this.isCurrent() || myEpoch !== this.epochGen) return;
       if (!this.video.muted && this.player.state.autoplayMuted) {
-        this.onState({ autoplayMuted: false });
+        this.onState({ autoplayMuted: false, autoplayBlocked: false });
+      } else if (this.player.state.autoplayBlocked) {
+        this.onState({ autoplayBlocked: false });
       }
     } catch (err) {
-      if (this.destroyed || !this.isCurrent()) return;
+      if (this.destroyed || !this.isCurrent() || myEpoch !== this.epochGen || err?.name === "AbortError") {
+        return;
+      }
       if (err?.name === "NotAllowedError" && !this.video.muted) {
         this.video.muted = true;
         this.onState({ autoplayMuted: true });
         try {
           await this.video.play();
-        } catch {
-          // Wait for user interaction
+          return;
+        } catch (mutedErr) {
+          if (
+            this.destroyed ||
+            !this.isCurrent() ||
+            myEpoch !== this.epochGen ||
+            mutedErr?.name === "AbortError"
+          ) {
+            return;
+          }
+          // Fall through to M4 blocked-autoplay suspension below
         }
       }
+      // M4: if even muted autoplay is blocked, pause-suspend ingestion so quota cannot leak indefinitely.
+      this.onState({ autoplayBlocked: true });
+      this.#schedulePauseSuspend();
     }
   }
 }
