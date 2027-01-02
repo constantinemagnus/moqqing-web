@@ -17,6 +17,7 @@
         --edge: 0.75rem;
         --text: #f1f5f9;
         --muted: #94a3b8;
+        --dim: rgba(255, 255, 255, 0.62);
         --accent: #38bdf8;
         --live: #ef4444;
         --hdr: #f59e0b;
@@ -283,6 +284,17 @@
         opacity: 1;
       }
 
+      /* Shared surface of the stats HUD and the settings menu */
+      .stats-hud,
+      .quality-popover {
+        padding: 0.5rem 0.75rem 0.65rem;
+        border: 0;
+        border-radius: 0.65rem;
+        background: rgba(10, 14, 24, 0.72);
+        backdrop-filter: blur(8px);
+        color: var(--text);
+      }
+
       /* Optional stats HUD (top-right) */
       .stats-hud {
         position: absolute;
@@ -291,11 +303,6 @@
         z-index: 5;
         /* Fixed width, so the card doesn't breathe with its numbers */
         inline-size: min(26rem, calc(100% - 1.5rem));
-        padding: 0.5rem 0.75rem 0.65rem;
-        border-radius: 0.65rem;
-        background: rgba(10, 14, 24, 0.72);
-        backdrop-filter: blur(8px);
-        color: var(--text);
         font: 500 0.75rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-variant-numeric: tabular-nums;
       }
@@ -430,7 +437,9 @@
       }
 
       .ctrl-btn[aria-pressed="true"] {
-        color: var(--accent);
+        /* Lighter than its neighbours, but still dark enough for the icon over a bright picture */
+        background-image: linear-gradient(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.18));
+        color: #fff;
       }
 
       .ctrl-btn[hidden] {
@@ -553,17 +562,12 @@
 
       .quality-popover {
         margin: 0;
-        padding: 0.4rem;
-        min-inline-size: 14.5rem;
-        max-inline-size: min(20rem, calc(100vw - 1.5rem));
+        inline-size: min(18.5rem, calc(100vw - 1.5rem));
         max-block-size: calc(100vh - 5.5rem);
         overflow-y: auto;
         overscroll-behavior: contain;
-        border: 0;
-        border-radius: 0.75rem;
-        background: var(--surface-strong);
-        color: var(--text);
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        font-size: 0.82rem;
+        font-weight: 500;
         position: fixed;
         inset: auto 0.85rem 4rem auto;
       }
@@ -588,114 +592,149 @@
         display: block;
       }
 
+      .quality-popover :focus-visible {
+        outline: 2px solid rgba(255, 255, 255, 0.7);
+        outline-offset: -2px;
+      }
+
       .quality-header {
-        margin: 0;
-        padding: 0.35rem 0.6rem 0.45rem;
-        font-size: 0.72rem;
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
-        color: var(--muted);
+        margin: 0 0 0.15rem;
+        font-size: 0.75rem;
+        color: var(--dim);
       }
 
       .quality-list {
         display: flex;
         flex-direction: column;
-        gap: 0.15rem;
       }
 
+      /* Bleeds into the card padding, so the text lines up with the labels below */
       .quality-row {
-        display: flex;
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 0.15rem;
-        inline-size: 100%;
-        min-block-size: 2.5rem;
-        padding: 0.45rem 0.65rem;
-        border: 0;
-        border-radius: 0.5rem;
-        background: transparent;
-        color: var(--text);
-        text-align: start;
-        cursor: pointer;
-        font-family: inherit;
-      }
-
-      @media (hover: hover) {
-        .quality-row:hover,
-        .segment:hover {
-          background: rgba(255, 255, 255, 0.1);
-        }
-      }
-
-      .quality-row[aria-checked="true"] {
-        background: rgba(56, 189, 248, 0.16);
-      }
-
-      .quality-row-title {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 0.6rem;
-        inline-size: 100%;
-        font-size: 0.85rem;
-        font-weight: 600;
-      }
-
-      .quality-row-check {
-        color: var(--accent);
-        font-size: 0.75rem;
-        font-weight: 700;
-      }
-
-      .quality-row-sub {
-        font-size: 0.74rem;
-        color: var(--muted);
-      }
-
-      .quality-section[hidden] {
-        display: none;
-      }
-
-      .menu-setting {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 0.75rem;
-        padding: 0.35rem 0.35rem 0.1rem 0.65rem;
-        font-size: 0.85rem;
-        font-weight: 600;
-      }
-
-      .segmented {
-        display: inline-flex;
-        gap: 0.15rem;
-        padding: 0.15rem;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.07);
-      }
-
-      .segment {
-        min-block-size: 2rem;
-        padding: 0 0.8rem;
+        inline-size: calc(100% + 0.8rem);
+        min-block-size: 1.9rem;
+        margin-inline: -0.4rem;
+        padding: 0 0.6rem 0 0.4rem;
         border: 0;
-        border-radius: 999px;
+        border-radius: 6px;
         background: transparent;
-        color: var(--muted);
-        font: 600 0.78rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        color: var(--dim);
+        font: inherit;
+        text-align: start;
         white-space: nowrap;
         cursor: pointer;
       }
 
+      .quality-row-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        line-height: 1.4;
+      }
+
+      .quality-row[aria-checked="true"] {
+        color: #fff;
+      }
+
+      /* Checkmark */
+      .quality-row[aria-checked="true"]::after {
+        content: "";
+        flex-shrink: 0;
+        inline-size: 0.3rem;
+        block-size: 0.6rem;
+        margin-block-end: 0.15rem;
+        border: solid currentColor;
+        border-width: 0 1.5px 1.5px 0;
+        transform: rotate(45deg);
+      }
+
+      /* A single rendition leaves nothing to choose: just say what is playing */
+      .quality-source {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        min-block-size: 1.9rem;
+        white-space: nowrap;
+      }
+
+      .quality-source-detail {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        line-height: 1.4;
+        color: var(--dim);
+        font-variant-numeric: tabular-nums;
+      }
+
+      @media (hover: hover) {
+        .quality-row:hover,
+        .segment:not([aria-checked="true"]):hover {
+          background: rgba(255, 255, 255, 0.07);
+          color: #fff;
+        }
+      }
+
+      .quality-section[hidden],
+      .quality-header[hidden] {
+        display: none;
+      }
+
+      .quality-section:not([hidden]) + .menu-settings {
+        margin-block-start: 0.4rem;
+        padding-block-start: 0.4rem;
+        border-block-start: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      .menu-settings {
+        display: grid;
+        gap: 0.35rem;
+      }
+
+      /* Every control gets the same column, so their left edges line up */
+      .menu-setting {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 10.5rem;
+        align-items: center;
+        column-gap: 1rem;
+        min-block-size: 2rem;
+        white-space: nowrap;
+      }
+
+      .segmented {
+        display: grid;
+        grid-auto-flow: column;
+        grid-auto-columns: minmax(0, 1fr);
+        gap: 2px;
+        padding: 2px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.06);
+      }
+
+      .segment {
+        position: relative;
+        min-block-size: 1.75rem;
+        padding: 0;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--dim);
+        font: inherit;
+        font-size: 0.78rem;
+        cursor: pointer;
+      }
+
       .segment[aria-checked="true"] {
-        background: rgba(56, 189, 248, 0.2);
+        background: rgba(255, 255, 255, 0.14);
         color: #fff;
       }
 
       /* Stats live in the bar when there is room, and in this menu on narrow screens */
       .menu-stats {
         display: none;
-        margin-block-start: 0.25rem;
+        margin-block-start: 0.35rem;
+        color: var(--text);
       }
 
       /* Floating overlays (unmute, toast & status) */
@@ -796,13 +835,20 @@
           min-inline-size: 2.75rem;
           min-block-size: 2.75rem;
         }
-        .segment,
-        .quality-row {
+        .quality-row,
+        .menu-setting {
           min-block-size: 2.75rem;
         }
-        /* 32px pills with a 44px hit area, so the top bar stays quiet */
+        .menu-settings {
+          gap: 0;
+        }
+        .segment {
+          min-block-size: 2rem;
+        }
+        /* 32px pills and segments with a 44px hit area, so they stay quiet */
         .room-chip::after,
-        .live-btn::after {
+        .live-btn::after,
+        .segment::after {
           content: "";
           position: absolute;
           inset: calc((2rem - 2.75rem) / 2) 0;
@@ -973,30 +1019,32 @@
             <p id="quality-header" class="quality-header">Quality</p>
             <div id="quality-list" class="quality-list" role="none"></div>
           </div>
-          <div class="menu-setting" role="group" aria-labelledby="fit-label">
-            <span id="fit-label">Picture</span>
-            <div id="fit-options" class="segmented" role="none">
-              <button class="segment" type="button" role="menuitemradio" data-value="contain">Fit</button>
-              <button class="segment" type="button" role="menuitemradio" data-value="cover">Fill</button>
+          <div class="menu-settings" role="none">
+            <div class="menu-setting" role="group" aria-labelledby="fit-label">
+              <span id="fit-label">Picture</span>
+              <div id="fit-options" class="segmented" role="none">
+                <button class="segment" type="button" role="menuitemradio" data-value="contain">Fit</button>
+                <button class="segment" type="button" role="menuitemradio" data-value="cover">Fill</button>
+              </div>
             </div>
-          </div>
-          <div class="menu-setting" role="group" aria-labelledby="latency-label">
-            <span id="latency-label">Latency</span>
-            <div id="latency-options" class="segmented" role="none">
-              <button class="segment" type="button" role="menuitemradio" data-value="sync" title="Closest to live">Sync</button>
-              <button class="segment" type="button" role="menuitemradio" data-value="smooth" title="Larger buffer for unstable networks">Smooth</button>
+            <div class="menu-setting" role="group" aria-labelledby="latency-label">
+              <span id="latency-label">Latency</span>
+              <div id="latency-options" class="segmented" role="none">
+                <button class="segment" type="button" role="menuitemradio" data-value="sync" title="Closest to live">Sync</button>
+                <button class="segment" type="button" role="menuitemradio" data-value="smooth" title="Larger buffer for unstable networks">Smooth</button>
+              </div>
             </div>
-          </div>
-          <div class="menu-setting" role="group" aria-labelledby="night-label">
-            <span id="night-label">Night mode</span>
-            <div id="night-options" class="segmented" role="none">
-              <button class="segment" type="button" role="menuitemradio" data-value="off">Off</button>
-              <button class="segment" type="button" role="menuitemradio" data-value="on" title="Evens out loud and quiet parts">On</button>
-              <button class="segment" type="button" role="menuitemradio" data-value="boost" title="Night mode at 200% volume">200%</button>
+            <div class="menu-setting" role="group" aria-labelledby="night-label">
+              <span id="night-label">Night mode</span>
+              <div id="night-options" class="segmented" role="none">
+                <button class="segment" type="button" role="menuitemradio" data-value="off">Off</button>
+                <button class="segment" type="button" role="menuitemradio" data-value="on" title="Evens out loud and quiet parts">On</button>
+                <button class="segment" type="button" role="menuitemradio" data-value="boost" title="Night mode at 200% volume">200%</button>
+              </div>
             </div>
           </div>
           <button id="menu-stats" class="quality-row menu-stats" type="button" role="menuitemcheckbox" aria-checked="false">
-            <span class="quality-row-title">Stream statistics</span>
+            <span class="quality-row-label">Stream statistics</span>
           </button>
         </div>
 
@@ -1129,6 +1177,7 @@
       const latencyOptions = document.getElementById("latency-options");
       const nightOptions = document.getElementById("night-options");
       const menuStats = document.getElementById("menu-stats");
+      const qualityHeader = document.getElementById("quality-header");
       const qualityList = document.getElementById("quality-list");
       const pipBtn = document.getElementById("pip-btn");
       const fsBtn = document.getElementById("fs-btn");
@@ -1379,6 +1428,24 @@
 
       let lastQualityRenderKey = "";
 
+      function codecName(codec) {
+        const names = { hvc1: "HEVC", hev1: "HEVC", avc1: "H.264", avc3: "H.264", av01: "AV1", vp09: "VP9" };
+        return names[codec?.split(".")[0]] ?? codec;
+      }
+
+      // Just the resolution, unless that leaves two rows looking the same.
+      function renditionLabels(renditions) {
+        let labels = renditions.map((r) => r.shortLabel);
+        for (const extra of [(r) => codecName(r.codec), (r) => formatBitrateLabel(r.bitrate), (r) => r.name]) {
+          const clashes = labels.map((label) => labels.indexOf(label) !== labels.lastIndexOf(label));
+          labels = labels.map((label, i) => {
+            const detail = clashes[i] ? extra(renditions[i]) : null;
+            return detail ? `${label} · ${detail}` : label;
+          });
+        }
+        return labels;
+      }
+
       function renderQualityMenu(state) {
         const renditions = state.renditions || [];
         if (renditions.length === 0) {
@@ -1393,15 +1460,13 @@
 
         const manual = state.manualRendition;
         const active = state.activeRendition;
-        qualityBtnFull.textContent = manual
-          ? active?.shortLabel || manual
-          : active
-            ? `Highest (${active.shortLabel})`
-            : "Highest";
+        const single = renditions.length === 1;
+        const auto = active ? `Auto (${active.shortLabel})` : "Auto";
+        qualityBtnFull.textContent = single || manual ? active?.shortLabel || manual || "Auto" : auto;
         qualityBtnCompact.textContent = active?.height ? `${active.height}p` : active?.shortLabel || manual || "Auto";
 
         // L2: skip DOM rebuild when quality rows did not change, and preserve keyboard focus if they did.
-        const renderKey = `${manual || ""}|${active?.name || ""}|${renditions.map((r) => `${r.name}:${r.title}:${r.subtitle}`).join(",")}`;
+        const renderKey = JSON.stringify([manual, active?.name, renditions.map((r) => [r.name, r.shortLabel, r.framerate, r.codec, r.bitrate])]);
         if (renderKey === lastQualityRenderKey) return;
         lastQualityRenderKey = renderKey;
 
@@ -1409,33 +1474,37 @@
           ? document.activeElement?.dataset?.rendition ?? null
           : null;
 
-        const items = [];
+        qualityHeader.hidden = single;
+        if (single) {
+          const [only] = renditions;
+          const row = document.createElement("div");
+          row.className = "quality-source";
+          const label = document.createElement("span");
+          label.textContent = "Source";
+          const detail = document.createElement("span");
+          detail.className = "quality-source-detail";
+          detail.textContent = [
+            only.shortLabel,
+            only.framerate ? `${Number(only.framerate.toFixed(2))}fps` : null,
+            codecName(only.codec),
+          ].filter(Boolean).join(" · ");
+          row.append(label, detail);
+          qualityList.replaceChildren(row);
+          if (focusedRendition !== null && isQualityOpen()) menuItems()[0]?.focus();
+          return;
+        }
 
-        const makeRow = (idKey, titleText, subText, checked, onPick) => {
+        const makeRow = (idKey, text, checked, onPick) => {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "quality-row";
           btn.dataset.rendition = idKey;
           btn.setAttribute("role", "menuitemradio");
           btn.setAttribute("aria-checked", String(checked));
-
-          const title = document.createElement("span");
-          title.className = "quality-row-title";
-          title.append(document.createTextNode(titleText));
-          if (checked) {
-            const check = document.createElement("span");
-            check.className = "quality-row-check";
-            check.textContent = "Active";
-            title.appendChild(check);
-          }
-
-          btn.appendChild(title);
-          if (subText) {
-            const sub = document.createElement("span");
-            sub.className = "quality-row-sub";
-            sub.textContent = subText;
-            btn.appendChild(sub);
-          }
+          const label = document.createElement("span");
+          label.className = "quality-row-label";
+          label.textContent = text;
+          btn.append(label);
           btn.addEventListener("click", () => {
             onPick();
             try {
@@ -1448,29 +1517,13 @@
           return btn;
         };
 
-        items.push(
-          makeRow(
-            "__highest__",
-            "Highest",
-            active ? `highest available · currently ${active.shortLabel}` : "highest available",
-            !manual,
-            () => player.setManualRendition(null)
+        const labels = renditionLabels(renditions);
+        qualityList.replaceChildren(
+          makeRow("__auto__", auto, !manual, () => player.setManualRendition(null)),
+          ...renditions.map((meta, i) =>
+            makeRow(meta.name, labels[i], manual === meta.name, () => player.setManualRendition(meta.name))
           )
         );
-
-        for (const meta of renditions) {
-          items.push(
-            makeRow(
-              meta.name,
-              meta.title,
-              meta.subtitle,
-              manual === meta.name,
-              () => player.setManualRendition(meta.name)
-            )
-          );
-        }
-
-        qualityList.replaceChildren(...items);
 
         if (focusedRendition !== null && isQualityOpen()) {
           const restored = qualityList.querySelector(`[data-rendition="${CSS.escape(focusedRendition)}"]`)
