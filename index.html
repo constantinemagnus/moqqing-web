@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070a12'/%3E%3Cpath fill='%2338bdf8' d='M11 8.5v15l13-7.5-13-7.5Z'/%3E%3C/svg%3E" />
     <title>moqqing</title>
@@ -10,10 +10,11 @@
       :root {
         color-scheme: only dark;
         --bg: #070a12;
+        --fill: rgba(10, 14, 24, 0.55);
+        --fill-hover: rgba(38, 46, 64, 0.72);
         --surface: rgba(12, 18, 32, 0.9);
         --surface-strong: rgba(15, 23, 42, 0.96);
-        --border: rgba(148, 163, 184, 0.24);
-        --border-strong: rgba(255, 255, 255, 0.36);
+        --edge: 0.75rem;
         --text: #f1f5f9;
         --muted: #94a3b8;
         --accent: #38bdf8;
@@ -86,61 +87,112 @@
         height: 100%;
         object-fit: contain;
         background: #000;
+        /* Taps and pinches are handled by the player, not by page zoom */
+        touch-action: none;
       }
 
-      /* Top-left dynamic live room switcher */
-      .room-switcher {
+      .player-video--fill {
+        object-fit: cover;
+      }
+
+      /* Top bar: live rooms, LIVE and HDR on the left, viewer count on the right */
+      .top-bar {
         position: absolute;
-        inset-block-start: 0.75rem;
-        inset-inline-start: 0.75rem;
+        inset-block-start: 0;
+        inset-inline: 0;
         z-index: 6;
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding-block-start: max(var(--edge), env(safe-area-inset-top));
+        padding-inline: max(var(--edge), env(safe-area-inset-left)) max(var(--edge), env(safe-area-inset-right));
+        pointer-events: none;
+      }
+
+      .top-group {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+        min-width: 0;
+      }
+
+      .top-group--end {
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+      }
+
+      .top-fade {
+        opacity: 0;
+        transition: opacity 180ms ease;
+      }
+
+      .player--chrome .top-fade,
+      .top-fade:has(:focus-visible) {
+        opacity: 1;
+      }
+
+      .player--chrome .top-fade button,
+      .top-fade:has(:focus-visible) button {
+        pointer-events: auto;
+      }
+
+      .room-switcher {
         display: flex;
         flex-wrap: wrap;
         gap: 0.4rem;
-        opacity: 0;
-        pointer-events: none;
-        transition: opacity 180ms ease;
+        min-width: 0;
       }
 
       .room-switcher[hidden] {
         display: none;
       }
 
-      .player--chrome .room-switcher,
-      .room-switcher:has(:focus-visible) {
-        opacity: 1;
-        pointer-events: auto;
+      /* One surface for every overlay pill and button: translucent dark fill, no outline */
+      .room-chip,
+      .live-btn,
+      .hdr-badge,
+      .viewer-count {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        min-block-size: 2rem;
+        padding: 0 0.75rem;
+        border: 0;
+        border-radius: 999px;
+        background: var(--fill);
+        backdrop-filter: blur(8px);
+        color: rgba(255, 255, 255, 0.92);
+        font: 600 0.8rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        white-space: nowrap;
+      }
+
+      .room-chip,
+      .live-btn {
+        gap: 0.4rem;
+        cursor: pointer;
+        transition: background-color 140ms ease, color 140ms ease;
       }
 
       .room-chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.4rem;
-        min-block-size: 2rem;
-        padding: 0.25rem 0.75rem;
-        border-radius: 999px;
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        background: rgba(10, 14, 24, 0.78);
-        backdrop-filter: blur(8px);
-        color: rgba(255, 255, 255, 0.78);
-        font: 600 0.8rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        cursor: pointer;
-        transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
-      }
-
-      .room-chip:hover {
-        color: #fff;
-        border-color: var(--border-strong);
-        background: var(--surface-strong);
+        max-inline-size: 100%;
+        color: rgba(255, 255, 255, 0.62);
       }
 
       .room-chip[aria-pressed="true"] {
         color: #fff;
-        border-color: rgba(56, 189, 248, 0.7);
-        background: var(--surface-strong);
       }
 
-      .room-dot {
+      .room-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        /* Keep descenders clear of the overflow clip */
+        line-height: 1.4;
+      }
+
+      .room-dot,
+      .live-dot {
         width: 0.45rem;
         height: 0.45rem;
         border-radius: 50%;
@@ -148,18 +200,60 @@
         flex-shrink: 0;
       }
 
+      .live-btn {
+        letter-spacing: 0.04em;
+        font-weight: 700;
+      }
+
+      /* The room pill already carries the live dot; LIVE only shows its own when behind or alone */
+      .live-dot {
+        display: none;
+      }
+
+      .room-switcher[hidden] + .live-btn .live-dot {
+        display: block;
+      }
+
+      .live-btn--behind .live-dot {
+        display: block;
+        background: var(--hdr);
+      }
+
+      .hdr-badge {
+        color: #fde68a;
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+      }
+
+      .viewer-count {
+        gap: 4px;
+        font-variant-numeric: tabular-nums;
+        color: rgba(255, 255, 255, 0.78);
+      }
+
+      .viewer-count-icon {
+        color: rgba(255, 255, 255, 0.55);
+        flex-shrink: 0;
+      }
+
+      .live-btn[hidden],
+      .hdr-badge[hidden],
+      .viewer-count[hidden] {
+        display: none;
+      }
+
       /* Optional stats HUD (top-right) */
       .stats-hud {
         position: absolute;
-        inset-block-start: 0.75rem;
-        inset-inline-end: 0.75rem;
-        z-index: 7;
+        inset-block-start: calc(max(var(--edge), env(safe-area-inset-top)) + 2.5rem);
+        inset-inline-end: max(var(--edge), env(safe-area-inset-right));
+        z-index: 5;
         min-inline-size: 16rem;
         max-inline-size: min(22rem, calc(100% - 1.5rem));
         padding: 0.65rem 0.85rem;
         border-radius: 0.65rem;
-        border: 1px solid var(--border);
-        background: rgba(7, 10, 18, 0.84);
+        background: rgba(7, 10, 18, 0.78);
         backdrop-filter: blur(10px);
         color: var(--text);
         font: 500 0.75rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -198,7 +292,8 @@
         align-items: center;
         justify-content: space-between;
         gap: 0.5rem;
-        padding: 2.25rem 0.85rem 0.7rem;
+        padding-block: 2.25rem max(0.7rem, env(safe-area-inset-bottom));
+        padding-inline: max(var(--edge), env(safe-area-inset-left)) max(var(--edge), env(safe-area-inset-right));
         background: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.35) 55%, transparent);
         opacity: 0;
         pointer-events: none;
@@ -227,17 +322,25 @@
         min-block-size: 2.5rem;
         padding: 0 0.55rem;
         border: 0;
-        border-radius: 0.5rem;
-        background: transparent;
+        border-radius: 999px;
+        background: var(--fill);
+        backdrop-filter: blur(8px);
+        white-space: nowrap;
         color: rgba(255, 255, 255, 0.92);
         font: 600 0.8125rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         cursor: pointer;
         transition: background-color 120ms ease, color 120ms ease;
       }
 
-      .ctrl-btn:hover {
-        background: rgba(255, 255, 255, 0.14);
-        color: #fff;
+      /* Touch browsers keep :hover stuck after a tap, which made the last-tapped button look different */
+      @media (hover: hover) {
+        .ctrl-btn:hover,
+        .room-chip:hover,
+        .live-btn:hover,
+        .unmute-btn:hover {
+          background: var(--fill-hover);
+          color: #fff;
+        }
       }
 
       .ctrl-btn[aria-pressed="true"] {
@@ -245,6 +348,18 @@
       }
 
       .ctrl-btn[hidden] {
+        display: none;
+      }
+
+      .quality-btn-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-inline-size: 12rem;
+        line-height: 1.4;
+      }
+
+      .quality-btn-label:empty,
+      .quality-btn-label--compact {
         display: none;
       }
 
@@ -345,80 +460,7 @@
         border-radius: 0.35rem;
       }
 
-      /* LIVE & HDR badges + viewer count */
-      .live-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.4rem;
-        min-block-size: 2rem;
-        padding: 0 0.6rem;
-        border: 0;
-        border-radius: 0.45rem;
-        background: transparent;
-        color: #fff;
-        font: 700 0.75rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        letter-spacing: 0.04em;
-        cursor: pointer;
-      }
-
-      .live-btn:hover {
-        background: rgba(255, 255, 255, 0.12);
-      }
-
-      .live-btn[hidden] {
-        display: none;
-      }
-
-      .live-dot {
-        width: 0.5rem;
-        height: 0.5rem;
-        border-radius: 50%;
-        background: var(--live);
-        flex-shrink: 0;
-      }
-
-      .live-btn--behind .live-dot {
-        background: var(--hdr);
-      }
-
-      .hdr-badge {
-        display: inline-flex;
-        align-items: center;
-        padding: 0.2rem 0.42rem;
-        border-radius: 0.3rem;
-        border: 1px solid rgba(245, 158, 11, 0.55);
-        background: rgba(245, 158, 11, 0.16);
-        color: #fde68a;
-        font: 700 0.68rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        letter-spacing: 0.05em;
-      }
-
-      .hdr-badge[hidden] {
-        display: none;
-      }
-
-      .viewer-count {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.3rem;
-        min-block-size: 2rem;
-        padding: 0 0.35rem;
-        font-size: 0.8125rem;
-        font-weight: 600;
-        font-variant-numeric: tabular-nums;
-        color: rgba(255, 255, 255, 0.9);
-      }
-
-      .viewer-count[hidden] {
-        display: none;
-      }
-
-      .viewer-count-icon {
-        color: #f87171;
-        flex-shrink: 0;
-      }
-
-      /* Quality popover menu */
+      /* Playback settings popover */
       #quality-btn {
         anchor-name: --quality-btn;
       }
@@ -428,8 +470,11 @@
         padding: 0.4rem;
         min-inline-size: 14.5rem;
         max-inline-size: min(20rem, calc(100vw - 1.5rem));
+        max-block-size: calc(100vh - 5.5rem);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        border: 0;
         border-radius: 0.75rem;
-        border: 1px solid var(--border);
         background: var(--surface-strong);
         color: var(--text);
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
@@ -490,8 +535,11 @@
         font-family: inherit;
       }
 
-      .quality-row:hover {
-        background: rgba(255, 255, 255, 0.1);
+      @media (hover: hover) {
+        .quality-row:hover,
+        .segment:hover {
+          background: rgba(255, 255, 255, 0.1);
+        }
       }
 
       .quality-row[aria-checked="true"] {
@@ -519,12 +567,58 @@
         color: var(--muted);
       }
 
-      /* Floating overlays (unmute & status) */
+      .quality-section[hidden] {
+        display: none;
+      }
+
+      .menu-setting {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.35rem 0.35rem 0.1rem 0.65rem;
+        font-size: 0.85rem;
+        font-weight: 600;
+      }
+
+      .segmented {
+        display: inline-flex;
+        gap: 0.15rem;
+        padding: 0.15rem;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.07);
+      }
+
+      .segment {
+        min-block-size: 2rem;
+        padding: 0 0.8rem;
+        border: 0;
+        border-radius: 999px;
+        background: transparent;
+        color: var(--muted);
+        font: 600 0.78rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+
+      .segment[aria-checked="true"] {
+        background: rgba(56, 189, 248, 0.2);
+        color: #fff;
+      }
+
+      /* Stats live in the bar when there is room, and in this menu on narrow screens */
+      .menu-stats {
+        display: none;
+        margin-block-start: 0.25rem;
+      }
+
+      /* Floating overlays (unmute, toast & status) */
       .status-overlay {
         position: absolute;
-        inset-block-start: 1.25rem;
-        inset-inline: 1rem;
+        inset: 0;
+        padding: 4rem 1rem;
         display: flex;
+        align-items: center;
         justify-content: center;
         pointer-events: none;
         z-index: 10;
@@ -539,7 +633,6 @@
         padding: 0.75rem 1.15rem;
         border-radius: 0.75rem;
         background: var(--surface);
-        border: 1px solid var(--border);
         text-align: center;
       }
 
@@ -566,19 +659,25 @@
         border-radius: 0.3rem;
       }
 
-      .unmute-btn {
+      .unmute-btn,
+      .toast {
         position: absolute;
-        inset-block-start: 1.25rem;
+        inset-block-start: 50%;
         inset-inline-start: 50%;
-        transform: translateX(-50%);
-        z-index: 12;
-        min-block-size: 2.5rem;
-        padding: 0.5rem 1.1rem;
+        transform: translate(-50%, -50%);
+        border: 0;
         border-radius: 999px;
-        border: 1px solid var(--border);
-        background: var(--surface-strong);
-        color: var(--text);
-        font: 600 0.875rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: rgba(10, 14, 24, 0.7);
+        backdrop-filter: blur(10px);
+        color: #fff;
+        white-space: nowrap;
+      }
+
+      .unmute-btn {
+        z-index: 12;
+        min-block-size: 2.75rem;
+        padding: 0 1.35rem;
+        font: 600 0.9rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         cursor: pointer;
       }
 
@@ -586,8 +685,19 @@
         display: none;
       }
 
-      .unmute-btn:hover {
-        border-color: var(--accent);
+      .toast {
+        z-index: 11;
+        padding: 0.7rem 1.15rem;
+        font: 600 1rem/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-variant-numeric: tabular-nums;
+        opacity: 0;
+        transition: opacity 220ms ease;
+        pointer-events: none;
+      }
+
+      .toast--visible {
+        opacity: 1;
+        transition-duration: 60ms;
       }
 
       :where(a, button):focus-visible {
@@ -595,23 +705,63 @@
         outline-offset: 2px;
       }
 
-      @media (pointer: coarse) {
+      @media (any-pointer: coarse), (max-width: 640px) {
         .ctrl-btn {
           min-inline-size: 2.75rem;
           min-block-size: 2.75rem;
         }
-        .room-chip {
-          min-block-size: 2.35rem;
+        .segment,
+        .quality-row {
+          min-block-size: 2.75rem;
         }
+        /* 32px pills with a 44px hit area, so the top bar stays quiet */
+        .room-chip::after,
+        .live-btn::after {
+          content: "";
+          position: absolute;
+          inset: calc((2rem - 2.75rem) / 2) 0;
+        }
+        .top-group,
+        .room-switcher {
+          row-gap: 0.75rem;
+        }
+        .room-chip,
+        .live-btn {
+          min-inline-size: 2.75rem;
+          justify-content: center;
+        }
+      }
+
+      @media (pointer: coarse) {
         .volume-slider {
           display: none;
         }
       }
 
+      @media (max-width: 640px) {
+        .volume-slider,
+        #stats-btn,
+        .quality-btn-label--full {
+          display: none;
+        }
+        .quality-btn-label--compact:not(:empty) {
+          display: block;
+          max-inline-size: 5.5rem;
+        }
+        .menu-stats {
+          display: flex;
+        }
+        .quality-popover {
+          right: max(var(--edge), env(safe-area-inset-right));
+        }
+      }
+
       @media (prefers-reduced-motion: reduce) {
-        .room-switcher,
+        .top-fade,
         .controls-bar,
         .room-chip,
+        .live-btn,
+        .toast,
         .ctrl-btn {
           transition: none;
         }
@@ -625,7 +775,29 @@
       <div id="player" class="player player--chrome">
         <video id="video" class="player-video" width="1920" height="1080" playsinline></video>
 
-        <nav id="room-switcher" class="room-switcher" aria-label="Live rooms" hidden></nav>
+        <div id="top-bar" class="top-bar">
+          <div class="top-group top-fade">
+            <nav id="room-switcher" class="room-switcher" aria-label="Live rooms" hidden></nav>
+            <button id="live-btn" class="live-btn" type="button" aria-label="Jump to live" hidden>
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="live-text">LIVE</span>
+            </button>
+            <span id="hdr-badge" class="hdr-badge" hidden>HDR</span>
+          </div>
+          <div class="top-group top-group--end">
+            <span id="viewer-count" class="viewer-count top-fade" role="status" aria-live="polite" hidden>
+              <svg class="viewer-count-icon" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  fill-rule="evenodd"
+                  clip-rule="evenodd"
+                  d="M10 9a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 8a6 6 0 1 1 12 0v.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V17Z"
+                />
+              </svg>
+              <span id="viewer-count-num"></span>
+            </span>
+          </div>
+        </div>
 
         <section id="stats-hud" class="stats-hud" aria-label="Stream playback statistics" hidden>
           <dl id="stats-grid" class="stats-grid"></dl>
@@ -663,25 +835,6 @@
                 aria-valuetext="100%"
               />
             </div>
-
-            <button id="live-btn" class="live-btn" type="button" hidden>
-              <span class="live-dot" aria-hidden="true"></span>
-              <span id="live-text">LIVE</span>
-            </button>
-
-            <span id="hdr-badge" class="hdr-badge" hidden>HDR</span>
-
-            <span id="viewer-count" class="viewer-count" role="status" aria-live="polite" hidden>
-              <svg class="viewer-count-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  fill-rule="evenodd"
-                  clip-rule="evenodd"
-                  d="M10 9a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 8a6 6 0 1 1 12 0v.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V17Z"
-                />
-              </svg>
-              <span id="viewer-count-num"></span>
-            </span>
           </div>
 
           <div class="controls-group">
@@ -697,11 +850,15 @@
               type="button"
               commandfor="quality-menu"
               command="toggle-popover"
-              aria-label="Video quality"
+              aria-label="Playback settings"
               aria-haspopup="menu"
-              hidden
+              aria-expanded="false"
             >
-              <span id="quality-btn-label">Highest</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="currentColor" d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z" />
+              </svg>
+              <span id="quality-btn-full" class="quality-btn-label quality-btn-label--full"></span>
+              <span id="quality-btn-compact" class="quality-btn-label quality-btn-label--compact"></span>
             </button>
 
             <button id="pip-btn" class="ctrl-btn" type="button" aria-label="Picture in Picture" hidden>
@@ -721,14 +878,26 @@
           </div>
         </div>
 
-        <div id="quality-menu" class="quality-popover" popover="auto" role="menu" aria-label="Video quality">
-          <p class="quality-header">Quality</p>
-          <div id="quality-list" class="quality-list"></div>
+        <div id="quality-menu" class="quality-popover" popover="auto" role="menu" aria-label="Playback settings">
+          <div id="quality-section" class="quality-section" role="group" aria-labelledby="quality-header" hidden>
+            <p id="quality-header" class="quality-header">Quality</p>
+            <div id="quality-list" class="quality-list" role="none"></div>
+          </div>
+          <div class="menu-setting" role="group" aria-labelledby="fit-label">
+            <span id="fit-label">Picture</span>
+            <div id="fit-options" class="segmented" role="none">
+              <button class="segment" type="button" role="menuitemradio" data-value="contain">Fit</button>
+              <button class="segment" type="button" role="menuitemradio" data-value="cover">Fill</button>
+            </div>
+          </div>
+          <button id="menu-stats" class="quality-row menu-stats" type="button" role="menuitemcheckbox" aria-checked="false">
+            <span class="quality-row-title">Stream statistics</span>
+          </button>
         </div>
 
-        <button id="unmute-btn" class="unmute-btn" type="button" hidden>
-          Click anywhere to unmute
-        </button>
+        <button id="unmute-btn" class="unmute-btn" type="button" hidden>Tap to unmute</button>
+
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
         <div id="status-overlay" class="status-overlay" role="status" aria-live="polite" hidden>
           <div class="status-card">
@@ -796,13 +965,34 @@
       const DEFAULT_ROOM = "night";
       const ROOM_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
       const VOLUME_KEY = "moqqing:volume";
+      const MUTED_KEY = "moqqing:muted";
+      const FIT_KEY = "moqqing:fit";
+      const CHROME_HIDE_MS = 2500;
+      const VOLUME_STEP = 0.05;
+
+      // localStorage throws in some private modes; playback must not depend on it.
+      const prefs = {
+        get(key) {
+          try {
+            return localStorage.getItem(key);
+          } catch {
+            return null;
+          }
+        },
+        set(key, value) {
+          try {
+            localStorage.setItem(key, value);
+          } catch {
+            // Ignore storage restrictions
+          }
+        },
+      };
 
       const playerEl = document.getElementById("player");
       const video = document.getElementById("video");
       const roomSwitcher = document.getElementById("room-switcher");
       const statsHud = document.getElementById("stats-hud");
       const statsGrid = document.getElementById("stats-grid");
-      const controlsBar = document.getElementById("controls-bar");
 
       const playBtn = document.getElementById("play-btn");
       const iconPlay = document.getElementById("icon-play");
@@ -821,8 +1011,12 @@
 
       const statsBtn = document.getElementById("stats-btn");
       const qualityBtn = document.getElementById("quality-btn");
-      const qualityBtnLabel = document.getElementById("quality-btn-label");
+      const qualityBtnFull = document.getElementById("quality-btn-full");
+      const qualityBtnCompact = document.getElementById("quality-btn-compact");
       const qualityMenu = document.getElementById("quality-menu");
+      const qualitySection = document.getElementById("quality-section");
+      const fitOptions = document.getElementById("fit-options");
+      const menuStats = document.getElementById("menu-stats");
       const qualityList = document.getElementById("quality-list");
       const pipBtn = document.getElementById("pip-btn");
       const fsBtn = document.getElementById("fs-btn");
@@ -830,6 +1024,7 @@
       const iconFsExit = document.getElementById("icon-fs-exit");
 
       const unmuteBtn = document.getElementById("unmute-btn");
+      const toast = document.getElementById("toast");
       const overlay = document.getElementById("status-overlay");
       const heading = document.getElementById("status-heading");
       const detail = document.getElementById("status-detail");
@@ -885,19 +1080,21 @@
         document.title = `${room} · moqqing`;
       }
 
-      // Restore persisted volume cleanly
+      // Restore persisted volume and mute
       let lastNonZeroVolume = 1;
-      try {
-        const rawSaved = localStorage.getItem(VOLUME_KEY);
-        if (rawSaved !== null && rawSaved !== "") {
-          const saved = Number(rawSaved);
-          if (Number.isFinite(saved) && saved >= 0 && saved <= 1) {
-            video.volume = saved;
-            if (saved > 0) lastNonZeroVolume = saved;
-          }
-        }
-      } catch {
-        // Ignore storage restrictions
+      const savedVolume = Number(prefs.get(VOLUME_KEY) || NaN);
+      if (savedVolume > 0 && savedVolume <= 1) {
+        video.volume = savedVolume;
+        lastNonZeroVolume = savedVolume;
+      }
+      if (prefs.get(MUTED_KEY) === "1") video.muted = true;
+
+      let toastTimer = null;
+      function showToast(text) {
+        toast.textContent = text;
+        toast.classList.add("toast--visible");
+        window.clearTimeout(toastTimer);
+        toastTimer = window.setTimeout(() => toast.classList.remove("toast--visible"), 700);
       }
 
       function syncVolumeUI() {
@@ -928,7 +1125,7 @@
         fsBtn.setAttribute("aria-label", isFs ? "Exit fullscreen" : "Enter fullscreen");
       }
 
-      // Chrome visibility auto-hide
+      // Chrome visibility auto-hide: pinned while paused or while the settings menu is open
       let chromeTimer = null;
       function isQualityOpen() {
         try {
@@ -938,15 +1135,16 @@
         }
       }
 
+      function hideChrome() {
+        if (video.paused || isQualityOpen()) return;
+        window.clearTimeout(chromeTimer);
+        playerEl.classList.remove("player--chrome");
+      }
+
       function showChrome() {
         playerEl.classList.add("player--chrome");
-        if (chromeTimer) window.clearTimeout(chromeTimer);
-        chromeTimer = window.setTimeout(() => {
-          const canHide = !video.paused && !isQualityOpen() && !controlsBar.matches(":hover") && !roomSwitcher.matches(":hover");
-          if (canHide) {
-            playerEl.classList.remove("player--chrome");
-          }
-        }, 2500);
+        window.clearTimeout(chromeTimer);
+        chromeTimer = window.setTimeout(hideChrome, CHROME_HIDE_MS);
       }
 
       playerEl.addEventListener("pointermove", (ev) => {
@@ -955,30 +1153,32 @@
       playerEl.addEventListener("pointerdown", showChrome);
       // L3: only hide immediately on hover-capable mouse leave; touch fires pointerleave on finger-up.
       playerEl.addEventListener("pointerleave", (ev) => {
-        if (ev.pointerType === "mouse" && !video.paused && !isQualityOpen()) {
-          playerEl.classList.remove("player--chrome");
-        }
+        if (ev.pointerType === "mouse") hideChrome();
       });
       qualityMenu.addEventListener("toggle", () => {
         const open = isQualityOpen();
         showChrome();
         qualityBtn.setAttribute("aria-expanded", String(open));
         if (open) {
-          const active = qualityList.querySelector('[aria-checked="true"]') || qualityList.querySelector(".quality-row");
-          active?.focus();
+          const items = menuItems();
+          (items.find((el) => el.getAttribute("aria-checked") === "true") || items[0])?.focus();
         }
       });
 
-      // L4: WAI-ARIA menu keyboard navigation inside quality menu (prevents ArrowUp/Down changing volume).
+      function menuItems() {
+        return Array.from(qualityMenu.querySelectorAll('[role^="menuitem"]')).filter((el) => el.offsetParent !== null);
+      }
+
+      // L4: WAI-ARIA menu keyboard navigation inside the menu (prevents ArrowUp/Down changing volume).
       qualityMenu.addEventListener("keydown", (ev) => {
-        const rows = Array.from(qualityList.querySelectorAll(".quality-row"));
+        const rows = menuItems();
         if (rows.length === 0) return;
         const idx = rows.indexOf(document.activeElement);
-        if (ev.key === "ArrowDown") {
+        if (ev.key === "ArrowDown" || ev.key === "ArrowRight") {
           ev.preventDefault();
           ev.stopPropagation();
           rows[(idx + 1 + rows.length) % rows.length].focus();
-        } else if (ev.key === "ArrowUp") {
+        } else if (ev.key === "ArrowUp" || ev.key === "ArrowLeft") {
           ev.preventDefault();
           ev.stopPropagation();
           rows[(idx - 1 + rows.length) % rows.length].focus();
@@ -1002,6 +1202,34 @@
         }
       });
 
+      // Two-or-more-way settings inside the menu, rendered as one segmented control each
+      function bindSegmented(group, onPick) {
+        group.addEventListener("click", (ev) => {
+          const btn = ev.target.closest("[data-value]");
+          if (btn) onPick(btn.dataset.value);
+        });
+        return (value) => {
+          for (const btn of group.querySelectorAll("[data-value]")) {
+            btn.setAttribute("aria-checked", String(btn.dataset.value === value));
+          }
+        };
+      }
+
+      // Fit (letterbox) or Fill (crop to the screen)
+      let fillScreen = prefs.get(FIT_KEY) === "cover";
+      const syncFitOptions = bindSegmented(fitOptions, (value) => setFill(value === "cover"));
+      function applyFit() {
+        video.classList.toggle("player-video--fill", fillScreen);
+        syncFitOptions(fillScreen ? "cover" : "contain");
+      }
+      function setFill(next) {
+        fillScreen = next;
+        prefs.set(FIT_KEY, next ? "cover" : "contain");
+        applyFit();
+        showToast(next ? "Fill" : "Fit");
+      }
+      applyFit();
+
       // Instantiate native MSE MoQ player
       const player = new MoqMsePlayer(video, {
         relayUrl: RELAY_URL,
@@ -1018,19 +1246,22 @@
         const renditions = state.renditions || [];
         if (renditions.length === 0) {
           lastQualityRenderKey = "";
-          qualityBtn.hidden = true;
+          qualitySection.hidden = true;
+          qualityBtnFull.textContent = "";
+          qualityBtnCompact.textContent = "";
           qualityList.replaceChildren();
           return;
         }
-        qualityBtn.hidden = false;
+        qualitySection.hidden = false;
 
         const manual = state.manualRendition;
         const active = state.activeRendition;
-        qualityBtnLabel.textContent = manual
+        qualityBtnFull.textContent = manual
           ? active?.shortLabel || manual
           : active
             ? `Highest (${active.shortLabel})`
             : "Highest";
+        qualityBtnCompact.textContent = active?.height ? `${active.height}p` : active?.shortLabel || manual || "Auto";
 
         // L2: skip DOM rebuild when quality rows did not change, and preserve keyboard focus if they did.
         const renderKey = `${manual || ""}|${active?.name || ""}|${renditions.map((r) => `${r.name}:${r.title}:${r.subtitle}`).join(",")}`;
@@ -1133,10 +1364,10 @@
         } else if (state.status === "live") {
           setStatus(false, "", "");
           if (state.autoplayBlocked) {
-            unmuteBtn.textContent = "Click to start playback";
+            unmuteBtn.textContent = "Tap to play";
             unmuteBtn.hidden = false;
           } else if (state.autoplayMuted && video.muted) {
-            unmuteBtn.textContent = "Click anywhere to unmute";
+            unmuteBtn.textContent = "Tap to unmute";
             unmuteBtn.hidden = false;
           } else {
             unmuteBtn.hidden = true;
@@ -1161,15 +1392,36 @@
         }
         if (video.volume > 0) {
           lastNonZeroVolume = video.volume;
-          try {
-            localStorage.setItem(VOLUME_KEY, String(video.volume));
-          } catch {
-            // Ignore
-          }
+          prefs.set(VOLUME_KEY, String(video.volume));
         }
+        prefs.set(MUTED_KEY, "0");
         unmuteBtn.hidden = true;
         player.state.autoplayMuted = false;
         syncVolumeUI();
+      }
+
+      // Only a deliberate mute is remembered; the browser's muted autoplay never lands here.
+      function muteByUser() {
+        video.muted = true;
+        unmuteBtn.hidden = true;
+        player.state.autoplayMuted = false;
+        prefs.set(MUTED_KEY, "1");
+        syncVolumeUI();
+      }
+
+      function nudgeVolume(delta) {
+        if (delta < 0 && video.muted) {
+          showToast("Muted");
+          return;
+        }
+        const next = Math.max(0, Math.min(1, Math.round((video.volume + delta) * 20) / 20));
+        if (next > 0) {
+          setUnmutedVolume(next);
+          showToast(`${Math.round(next * 100)}%`);
+        } else {
+          muteByUser();
+          showToast("Muted");
+        }
       }
 
       unmuteBtn.addEventListener("click", (ev) => {
@@ -1186,15 +1438,20 @@
       let lastVideoPointerType = "mouse";
       let clickDelayTimer = null;
       let chromeWasVisibleOnDown = true;
+      let menuWasOpenOnDown = false;
+      let suppressClickUntil = 0;
       let lastSingleToggleAt = 0;
       let preSingleTogglePaused = null;
 
       video.addEventListener("pointerdown", (ev) => {
         lastVideoPointerType = ev.pointerType || "mouse";
         chromeWasVisibleOnDown = playerEl.classList.contains("player--chrome");
+        menuWasOpenOnDown = isQualityOpen();
       });
 
       video.addEventListener("click", (ev) => {
+        // The click that ends a pinch or dismisses the menu is not a tap on the video.
+        if (performance.now() < suppressClickUntil || menuWasOpenOnDown) return;
         if (player.state.autoplayBlocked) {
           setUnmutedVolume();
           player.jumpToLive();
@@ -1204,8 +1461,10 @@
           setUnmutedVolume();
           return;
         }
-        if (lastVideoPointerType === "touch" && !chromeWasVisibleOnDown) {
-          showChrome();
+        // Touch taps only toggle the overlay; play/pause has its own button.
+        if (lastVideoPointerType === "touch") {
+          if (chromeWasVisibleOnDown) hideChrome();
+          else showChrome();
           return;
         }
         if (clickDelayTimer) {
@@ -1230,6 +1489,7 @@
       });
 
       video.addEventListener("dblclick", () => {
+        if (performance.now() < suppressClickUntil || menuWasOpenOnDown) return;
         if (clickDelayTimer) {
           window.clearTimeout(clickDelayTimer);
           clickDelayTimer = null;
@@ -1246,6 +1506,55 @@
         toggleFullscreen();
       });
 
+      // Two-finger pinch: out fills the screen, in fits the whole picture. One change per gesture.
+      const touchPoints = new Map();
+      let pinchStartDist = 0;
+      function pinchDistance() {
+        const [a, b] = touchPoints.values();
+        return Math.hypot(a.x - b.x, a.y - b.y);
+      }
+      video.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType !== "touch") return;
+        touchPoints.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+        pinchStartDist = touchPoints.size === 2 ? pinchDistance() : 0;
+      });
+      video.addEventListener("pointermove", (ev) => {
+        if (!touchPoints.has(ev.pointerId)) return;
+        touchPoints.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+        if (touchPoints.size !== 2) return;
+        suppressClickUntil = performance.now() + 400;
+        if (pinchStartDist <= 0) return;
+        const ratio = pinchDistance() / pinchStartDist;
+        if (ratio > 1.15 || ratio < 0.87) {
+          pinchStartDist = 0;
+          setFill(ratio > 1);
+        }
+      });
+      for (const type of ["pointerup", "pointercancel"]) {
+        window.addEventListener(type, (ev) => {
+          if (touchPoints.delete(ev.pointerId)) pinchStartDist = 0;
+        });
+      }
+      // iOS Safari zooms the page on pinch regardless of touch-action.
+      playerEl.addEventListener("gesturestart", (ev) => ev.preventDefault());
+
+      // Mouse wheel over the player changes volume, one step per notch.
+      let wheelTravel = 0;
+      playerEl.addEventListener(
+        "wheel",
+        (ev) => {
+          if (ev.ctrlKey || qualityMenu.contains(ev.target)) return;
+          ev.preventDefault();
+          const px = ev.deltaY * (ev.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : ev.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 400 : 1);
+          if (Math.sign(px) !== Math.sign(wheelTravel)) wheelTravel = 0;
+          wheelTravel += px;
+          if (Math.abs(wheelTravel) < 50) return;
+          nudgeVolume(wheelTravel < 0 ? VOLUME_STEP : -VOLUME_STEP);
+          wheelTravel = 0;
+        },
+        { passive: false }
+      );
+
       function togglePlayPause() {
         if (video.paused) {
           player.jumpToLive();
@@ -1260,18 +1569,36 @@
           setUnmutedVolume();
         } else {
           lastNonZeroVolume = video.volume;
-          video.muted = true;
-          syncVolumeUI();
+          muteByUser();
         }
       }
 
-      function toggleFullscreen() {
-        const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-        if (fsEl) {
-          (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
-        } else {
-          const req = playerEl.requestFullscreen || playerEl.webkitRequestFullscreen || video.webkitEnterFullscreen;
-          req?.call(req === video.webkitEnterFullscreen ? video : playerEl)?.catch?.(() => {});
+      async function toggleFullscreen() {
+        try {
+          if (document.fullscreenElement || document.webkitFullscreenElement) {
+            await (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+            return;
+          }
+          const req = playerEl.requestFullscreen || playerEl.webkitRequestFullscreen;
+          if (!req) {
+            // iPhone Safari only takes the video itself fullscreen, and rotates on its own.
+            video.webkitEnterFullscreen?.();
+            return;
+          }
+          await req.call(playerEl);
+          await screen.orientation?.lock?.("landscape");
+        } catch {
+          // Fullscreen denied, or orientation lock unsupported (desktop, iOS)
+        }
+      }
+
+      function onFullscreenChange() {
+        syncFullscreenUI();
+        if (document.fullscreenElement || document.webkitFullscreenElement) return;
+        try {
+          screen.orientation?.unlock?.();
+        } catch {
+          // Ignore if unsupported
         }
       }
 
@@ -1285,14 +1612,7 @@
         if (val > 0) {
           setUnmutedVolume(val);
         } else {
-          video.volume = 0;
-          video.muted = true;
-          try {
-            localStorage.setItem(VOLUME_KEY, "0");
-          } catch {
-            // Ignore
-          }
-          syncVolumeUI();
+          muteByUser();
         }
       });
 
@@ -1345,18 +1665,23 @@
         statsGrid.replaceChildren(frag);
       }
 
-      statsBtn.addEventListener("click", () => {
+      function toggleStats() {
         statsVisible = !statsVisible;
         statsHud.hidden = !statsVisible;
         statsBtn.setAttribute("aria-pressed", String(statsVisible));
+        menuStats.setAttribute("aria-checked", String(statsVisible));
         updateStatsHud();
-      });
+      }
+      statsBtn.addEventListener("click", toggleStats);
+      menuStats.addEventListener("click", toggleStats);
 
       window.setInterval(updateStatsHud, 500);
 
       // Keyboard shortcuts (ignore when typing, inside range slider, or while quality menu is open)
       window.addEventListener("keydown", (ev) => {
         if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+        // Holding a key down should ramp the volume but not flap the toggles.
+        if (ev.repeat && !ev.key.startsWith("Arrow")) return;
         if (isQualityOpen() || (ev.target instanceof Node && qualityMenu.contains(ev.target))) return;
         const tag = ev.target?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -1373,6 +1698,11 @@
           case "m":
             ev.preventDefault();
             toggleMute();
+            showToast(video.muted ? "Muted" : `${Math.round(video.volume * 100)}%`);
+            break;
+          case "z":
+            ev.preventDefault();
+            setFill(!fillScreen);
             break;
           case "f":
             ev.preventDefault();
@@ -1386,47 +1716,93 @@
             break;
           case "i":
             ev.preventDefault();
-            statsBtn.click();
+            toggleStats();
             break;
           case "arrowup":
             ev.preventDefault();
-            setUnmutedVolume(Math.min(1, Math.round((video.volume + 0.05) * 20) / 20));
+            nudgeVolume(VOLUME_STEP);
             break;
-          case "arrowdown": {
+          case "arrowdown":
             ev.preventDefault();
-            const nextVol = Math.max(0, Math.round((video.volume - 0.05) * 20) / 20);
-            video.volume = nextVol;
-            if (nextVol === 0) {
-              video.muted = true;
-            } else {
-              lastNonZeroVolume = nextVol;
-            }
-            try {
-              localStorage.setItem(VOLUME_KEY, String(nextVol));
-            } catch {
-              // Ignore
-            }
-            syncVolumeUI();
+            nudgeVolume(-VOLUME_STEP);
             break;
-          }
         }
       });
 
-      video.addEventListener("play", () => {
+      // Lock screen and media keys go through the same play/pause path as the button.
+      const mediaSession = "mediaSession" in navigator ? navigator.mediaSession : null;
+      function syncMediaSession() {
+        if (!mediaSession) return;
+        mediaSession.playbackState = video.paused ? "paused" : "playing";
+        if (mediaSession.metadata?.title !== room && "MediaMetadata" in window) {
+          mediaSession.metadata = new MediaMetadata({ title: room, artist: "moqqing" });
+        }
+      }
+      for (const [action, wantsPlay] of [["play", true], ["pause", false]]) {
+        try {
+          mediaSession?.setActionHandler(action, () => {
+            if (video.paused === wantsPlay) togglePlayPause();
+          });
+        } catch {
+          // Action not supported by this browser
+        }
+      }
+
+      // Keep the screen on while actually playing. The browser drops the lock whenever the tab is hidden.
+      let wakeLock = null;
+      let wakeLockPending = false;
+      async function syncWakeLock() {
+        if (!navigator.wakeLock || wakeLockPending) return;
+        const wanted = () => !video.paused && document.visibilityState === "visible";
+        if (wanted() === Boolean(wakeLock)) return;
+        wakeLockPending = true;
+        try {
+          if (wakeLock) {
+            const held = wakeLock;
+            wakeLock = null;
+            await held.release();
+          } else {
+            const lock = await navigator.wakeLock.request("screen");
+            wakeLock = lock;
+            lock.addEventListener("release", () => {
+              if (wakeLock === lock) wakeLock = null;
+            });
+          }
+        } catch {
+          // Denied (e.g. battery saver); the next play or visibility change tries again
+          wakeLockPending = false;
+          return;
+        }
+        wakeLockPending = false;
+        // Playback may have changed while the request was in flight.
+        if (wanted() !== Boolean(wakeLock)) syncWakeLock();
+      }
+      document.addEventListener("visibilitychange", syncWakeLock);
+      window.addEventListener("pagehide", () => {
+        wakeLock?.release().catch(() => {});
+      });
+
+      function onPlaybackChange() {
         syncPlayUI();
+        syncMediaSession();
+        syncWakeLock();
+      }
+
+      video.addEventListener("play", () => {
+        onPlaybackChange();
         showChrome();
       });
       video.addEventListener("pause", () => {
-        syncPlayUI();
+        onPlaybackChange();
         playerEl.classList.add("player--chrome");
       });
-      video.addEventListener("emptied", syncPlayUI);
+      video.addEventListener("emptied", onPlaybackChange);
       video.addEventListener("volumechange", syncVolumeUI);
-      document.addEventListener("fullscreenchange", syncFullscreenUI);
-      document.addEventListener("webkitfullscreenchange", syncFullscreenUI);
+      document.addEventListener("fullscreenchange", onFullscreenChange);
+      document.addEventListener("webkitfullscreenchange", onFullscreenChange);
 
       syncVolumeUI();
-      syncPlayUI();
+      onPlaybackChange();
       syncFullscreenUI();
 
       // M12: catch any unexpected synchronous startup failure so presence & room discovery still initialize.
@@ -1575,7 +1951,10 @@
               const dot = document.createElement("span");
               dot.className = "room-dot";
               dot.setAttribute("aria-hidden", "true");
-              btn.append(dot, document.createTextNode(name));
+              const label = document.createElement("span");
+              label.className = "room-name";
+              label.textContent = name;
+              btn.append(dot, label);
 
               btn.addEventListener("click", (ev) => {
                 ev.stopPropagation();
@@ -1604,6 +1983,7 @@
             window.history.replaceState(null, "", nextUrl);
           }
           player.setBroadcast(broadcastName, { preservePause: !manual });
+          syncMediaSession();
           reconnectPresenceRoom();
           renderRoomSwitcher(currentLiveRooms);
         }
