@@ -50,8 +50,8 @@ const LATENCY_MODES = {
   sync: { targetSec: 0.5, relayMinMs: 500, relayMaxMs: 2500, cushionSec: 0.25 },
   smooth: { targetSec: 1.0, relayMinMs: 1000, relayMaxMs: 4000, cushionSec: 0.4 },
 };
-// Rides out network freezes of up to about a second, where sync already stalls.
-const DEFAULT_LATENCY_MODE = "smooth";
+// "Low" in the menu. Smooth is the fallback for networks that freeze for more than about half a second.
+const DEFAULT_LATENCY_MODE = "sync";
 
 // Outages: keep the last frame up for this long before giving up on it.
 const OUTAGE_HOLD_MS = 60_000; // relay unreachable

@@ -1035,7 +1035,7 @@
             <div class="menu-setting" role="group" aria-labelledby="latency-label">
               <span id="latency-label">Latency</span>
               <div id="latency-options" class="segmented" role="none">
-                <button class="segment" type="button" role="menuitemradio" data-value="sync" title="Closest to live">Sync</button>
+                <button class="segment" type="button" role="menuitemradio" data-value="sync" title="Closest to live">Low</button>
                 <button class="segment" type="button" role="menuitemradio" data-value="smooth" title="Larger buffer for unstable networks">Smooth</button>
               </div>
             </div>
@@ -1110,7 +1110,7 @@
     </script>
     <script type="module">
       // Browsers cache these for hours but always refetch this page: bump a file's v whenever it changes.
-      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=5";
+      import { MoqMsePlayer, formatBitrateLabel } from "./moq-player.js?v=6";
       import { AudioBoost } from "./audio-boost.js?v=2";
       import { StatsHud } from "./stats-hud.js?v=4";
 
@@ -1427,7 +1427,7 @@
         player.setLatencyMode(mode);
         prefs.set(LATENCY_KEY, player.latencyMode);
         syncLatencyOptions(player.latencyMode);
-        showToast(mode === "sync" ? "Sync" : "Smooth");
+        showToast(mode === "sync" ? "Low latency" : "Smooth");
       });
       syncLatencyOptions(player.latencyMode);
 
